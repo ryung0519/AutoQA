@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>SPA 로딩 테스트</title>
+</head>
+<body>
+  <div id="app">
+    <p>Loading...</p>
+  </div>
+
+  <script>
+    // 실제 SPA처럼, 초기 HTML에는 로그인 폼이 없고
+    // 1초 후 JS가 동적으로 폼을 그려넣는다.
+    setTimeout(() => {
+      document.getElementById('app').innerHTML = `
+        <h1>로그인</h1>
+        <form id="loginForm">
+          <label for="username">아이디</label>
+          <input type="text" id="username" name="username" aria-label="아이디" />
+
+          <label for="password">비밀번호</label>
+          <input type="password" id="password" name="password" aria-label="비밀번호" />
+
+          <button type="button" id="loginBtn" onclick="handleLogin()">로그인</button>
+        </form>
+        <div id="message"></div>
+      `;
+    }, 1000);
+
+    function handleLogin() {
+      const username = document.getElementById('username').value;
+      const password = document.getElementById('password').value;
+      const msg = document.getElementById('message');
+
+      if (username === 'testuser01' && password === 'Passw0rd!23') {
+        msg.textContent = '로그인 성공! 환영합니다, ' + username;
+      } else {
+        msg.textContent = '아이디 또는 비밀번호가 올바르지 않습니다.';
+      }
+    }
+  </script>
+</body>
+</html>

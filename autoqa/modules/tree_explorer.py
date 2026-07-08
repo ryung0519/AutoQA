@@ -1,0 +1,438 @@
+"""
+1단계: 메뉴 트리 탐색 및 기능 리스트 추출
+★ 인터셉트 게이트웨이: 기능 리스트 생성 후 일시정지, 인간이 수정/확인해야 다음 단계 진입
+
+기획서 원문 규칙:
+    - 시스템은 곧바로 테스트를 진행하지 않고 화면을 멈춘 뒤 기능 리스트를 먼저 보여준다.
+    - 사용자가 불필요한 기능을 삭제하거나, 잘못 분류된 명칭을 수정하고
+      [확인/다음]을 눌러야 다음 단계로 진입한다.
+"""
+
+from __future__ import annotations
+
+from typing import Callable, Optional
+from urllib.parse import urljoin, urlparse
+
+from playwright.async_api import Page, async_playwright
+
+from autoqa.core.models import FeatureNode, FeatureTree, SessionContext
+from autoqa.modules.page_snapshot import capture_snapshot, wait_for_page_ready
+from autoqa.utils.ai_client import AIClient, PageSnapshot
+from autoqa.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# 크롤링 시 방문할 최대 페이지 수 / 깊이 (프롬프트 길이와 실행 시간을 제어하기 위한 안전장치)
+MAX_PAGES_TO_VISIT = 30
+MAX_CRAWL_DEPTH = 3
+# 로그인 후 SPA 네비게이션 탐색 시 클릭할 최대 메뉴 항목 수
+MAX_SPA_NAV_CLICKS = 20
+
+
+class HumanReviewRequiredError(Exception):
+    """기능 리스트가 아직 인간 검수를 통과하지 못한 상태에서 다음 단계 진입을 시도할 때 발생"""
+
+
+class TreeExplorer:
+    """
+    1단계 모듈: 실제 사이트를 BFS로 크롤링해 페이지 스냅샷을 모으고,
+    AI(classify_site_structure)에게 분류를 요청해 기능 트리를 만든다.
+    이후 인간 검수 게이트를 통과시키는 책임도 함께 진다.
+    """
+
+    def __init__(
+        self,
+        ai_client: AIClient,
+        headless: bool = True,
+        session: Optional[SessionContext] = None,
+    ) -> None:
+        self._ai_client = ai_client
+        self._headless = headless
+        self._session = session  # 크롤링 전 자동 로그인에 사용할 계정
+
+    async def explore(self, target_url: str) -> FeatureTree:
+        """
+        타겟 URL을 실제로 크롤링하여 페이지 스냅샷들을 수집한 뒤,
+        AI에게 분류를 요청해 1차 기능 리스트 초안을 만든다 (아직 미검수 상태).
+        """
+        snapshots = await self._crawl_site(target_url)
+        result = await self._ai_client.classify_site_structure(target_url, snapshots)
+        return FeatureTree(target_url=target_url, root_nodes=result.nodes, is_reviewed_by_human=False)
+
+    async def _crawl_site(self, target_url: str) -> list[PageSnapshot]:
+        """
+        target_url에서 시작해 같은 origin의 링크를 BFS로 따라가며
+        최대 MAX_PAGES_TO_VISIT개 페이지의 스냅샷을 수집한다.
+        계정 정보가 있으면 크롤링 전에 CSS 셀렉터로 직접 로그인한다.
+        """
+        origin = urlparse(target_url).netloc
+        visited: set[str] = set()
+        snapshots: list[PageSnapshot] = []
+
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=self._headless)
+            page = await browser.new_page(ignore_https_errors=True)
+            try:
+                if self._session and self._session.username:
+                    # 로그인 시도: 로그인 페이지 URL(target_url)은 방문 완료로 표시
+                    visited.add(target_url)
+                    logged_in = await self._login_direct(page, target_url)
+                    if logged_in:
+                        logger.info("[탐색] 로그인 성공 → 현재 URL: %s", page.url)
+                        visited.add(page.url)
+                        snapshot = await capture_snapshot(page)
+                        snapshots.append(snapshot)
+
+                        # SPA 네비게이션 탐색: href 없이 JS로 화면 전환하는 메뉴 항목 클릭
+                        spa_snapshots = await self._explore_spa_nav(page, origin, visited)
+                        snapshots.extend(spa_snapshots)
+
+                        # 대시보드 href 링크를 BFS 큐 초기값으로 사용
+                        queue: list[tuple[str, int]] = []
+                        for link in snapshot.links:
+                            normalized = urljoin(page.url, link)
+                            if urlparse(normalized).netloc == origin and normalized not in visited:
+                                queue.append((normalized, 1))
+                    else:
+                        logger.warning("[탐색] 로그인 실패 → 비로그인 상태로 크롤링")
+                        queue = [(target_url, 0)]
+                        visited.discard(target_url)
+                else:
+                    queue = [(target_url, 0)]
+
+                while queue and len(snapshots) < MAX_PAGES_TO_VISIT:
+                    url, depth = queue.pop(0)
+                    if url in visited:
+                        continue
+                    visited.add(url)
+
+                    try:
+                        await page.goto(url, timeout=10000)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("페이지 방문 실패: %s (%s)", url, exc)
+                        continue
+
+                    snapshot = await capture_snapshot(page)
+                    snapshots.append(snapshot)
+                    logger.info("[탐색] 페이지 수집 %d/%d: %s", len(snapshots), MAX_PAGES_TO_VISIT, url)
+
+                    if depth < MAX_CRAWL_DEPTH:
+                        for link in snapshot.links:
+                            normalized = urljoin(url, link)
+                            if urlparse(normalized).netloc == origin and normalized not in visited:
+                                queue.append((normalized, depth + 1))
+            finally:
+                await browser.close()
+
+        return snapshots
+
+    async def _explore_spa_nav(
+        self, page: Page, origin: str, visited: set[str]
+    ) -> list[PageSnapshot]:
+        """
+        로그인 후 메인 페이지의 모든 클릭 가능 요소를 순회하며
+        내용이 바뀌는 경우 스냅샷을 수집한다.
+
+        특정 CSS 클래스/위치에 의존하지 않고 페이지 전체의 visible 요소를 탐색하므로
+        좌측 사이드바뿐 아니라 우측 메뉴바, 상단 탭 등 어떤 위치의 메뉴도 캡처한다.
+        """
+        home_url = page.url
+        snapshots: list[PageSnapshot] = []
+
+        # ── 1. 클릭 후보 수집: 페이지의 모든 visible 인터랙티브 요소 ─────────
+        try:
+            raw_items: list[dict] = await page.evaluate("""() => {
+                const tags = 'a, button, [role="button"], [role="menuitem"], [role="tab"], [role="link"]';
+                return Array.from(document.querySelectorAll(tags))
+                    .filter(e => {
+                        const r = e.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    })
+                    .map(e => ({
+                        text: (e.innerText || e.textContent || e.getAttribute('aria-label') || e.title || '').trim(),
+                        href: e.href || '',
+                        tag: e.tagName,
+                        x: Math.round(e.getBoundingClientRect().x),
+                        y: Math.round(e.getBoundingClientRect().y),
+                    }))
+                    .filter(e => e.text.length > 0 && e.text.length <= 30);
+            }""")
+        except Exception:  # noqa: BLE001
+            return []
+
+        # 중복 텍스트 제거, 최대 MAX_SPA_NAV_CLICKS개
+        seen_texts: set[str] = set()
+        candidates: list[dict] = []
+        for item in raw_items:
+            text = item.get("text", "").strip()
+            if text and text not in seen_texts:
+                seen_texts.add(text)
+                candidates.append(item)
+            if len(candidates) >= MAX_SPA_NAV_CLICKS:
+                break
+
+        logger.info("[SPA탐색] 클릭 후보 %d개 발견 (전체 위치 대상)", len(candidates))
+
+        # 초기 페이지 본문 서명 (내용 변화 감지용)
+        try:
+            initial_body = await page.inner_text("body")
+        except Exception:  # noqa: BLE001
+            initial_body = ""
+        visited_signatures: set[str] = {initial_body[:300]}
+
+        # ── 2. 각 항목 클릭 → 내용 변화 감지 → 스냅샷 수집 ────────────────
+        for item in candidates:
+            text = item["text"]
+            href = item.get("href") or ""
+
+            try:
+                if href and urlparse(href).netloc == origin and href not in visited:
+                    # href가 있는 경우 goto로 이동
+                    await page.goto(href, timeout=8000)
+                    visited.add(href)
+                else:
+                    # SPA: 텍스트로 요소를 찾아 클릭
+                    loc = page.get_by_text(text, exact=True).first
+                    if not await loc.count():
+                        loc = page.get_by_text(text).first
+                    if not await loc.count():
+                        continue
+                    if not await loc.is_visible(timeout=500):
+                        continue
+                    await loc.click(timeout=3000)
+
+                await wait_for_page_ready(page)
+
+                # 내용이 실질적으로 바뀐 경우에만 스냅샷 수집
+                try:
+                    new_body = await page.inner_text("body")
+                except Exception:  # noqa: BLE001
+                    new_body = ""
+
+                signature = new_body[:300]
+                if signature not in visited_signatures:
+                    visited_signatures.add(signature)
+                    snapshot = await capture_snapshot(page)
+                    snapshots.append(snapshot)
+                    logger.info(
+                        "[SPA탐색] '%s' (x=%d,y=%d) 클릭 → 새 화면 수집 (%s)",
+                        text, item.get("x", 0), item.get("y", 0), page.url,
+                    )
+
+            except Exception:  # noqa: BLE001
+                pass
+
+            # 홈으로 복귀
+            try:
+                if page.url != home_url:
+                    await page.goto(home_url, timeout=8000)
+                    await wait_for_page_ready(page)
+            except Exception:  # noqa: BLE001
+                pass
+
+            if len(snapshots) >= MAX_SPA_NAV_CLICKS:
+                break
+
+        logger.info("[SPA탐색] 완료 — 추가 수집 스냅샷 %d개", len(snapshots))
+        return snapshots
+
+    async def _login_direct(self, page: Page, target_url: str) -> bool:
+        """
+        CSS 셀렉터로 직접 로그인 폼을 찾아 채운다. AI 없이 동작하므로 안정적이다.
+        - 아이디 필드: type=email/text, name/id에 user·id·email 포함, placeholder 키워드
+        - 비밀번호 필드: type=password (항상 명확)
+        - 제출: type=submit 버튼, 텍스트에 로그인/Login 포함 버튼, Enter 키 폴백
+        """
+        username = self._session.username  # type: ignore[union-attr]
+        password = self._session.password or ""
+
+        try:
+            await page.goto(target_url, timeout=15000)
+            await wait_for_page_ready(page)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[탐색 로그인] 페이지 접속 실패: %s", exc)
+            return False
+
+        # 비밀번호 필드가 없으면 이미 인증된 상태
+        pw_count = await page.locator('input[type="password"]').count()
+        if pw_count == 0:
+            logger.info("[탐색 로그인] 비밀번호 필드 없음 → 이미 로그인 상태")
+            return True
+
+        # ── 아이디/이메일 입력 ────────────────────────────────────
+        id_selectors = [
+            'input[type="email"]',
+            'input[type="text"][name*="user" i]',
+            'input[type="text"][name*="id" i]',
+            'input[type="text"][name*="login" i]',
+            'input[type="text"][id*="user" i]',
+            'input[type="text"][id*="id" i]',
+            'input[type="text"][placeholder*="아이디"]',
+            'input[type="text"][placeholder*="ID" i]',
+            'input[type="text"][placeholder*="이메일"]',
+            'input[type="text"]',   # 최후 수단: 첫 번째 텍스트 필드
+        ]
+        id_filled = False
+        for sel in id_selectors:
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() and await loc.is_visible(timeout=1500):
+                    await loc.fill(username, timeout=3000)
+                    id_filled = True
+                    logger.info("[탐색 로그인] 아이디 입력 완료 (selector: %s)", sel)
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+
+        if not id_filled:
+            logger.warning("[탐색 로그인] 아이디 필드를 찾지 못함 — 비밀번호만 입력 시도")
+
+        # ── 비밀번호 입력 ─────────────────────────────────────────
+        pw_loc = page.locator('input[type="password"]').first
+        try:
+            await pw_loc.fill(password, timeout=3000)
+            logger.info("[탐색 로그인] 비밀번호 입력 완료")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[탐색 로그인] 비밀번호 입력 실패: %s", exc)
+            return False
+
+        before_url = page.url
+
+        # ── 로그인 버튼 클릭 ──────────────────────────────────────
+        submit_selectors = [
+            'button[type="submit"]',
+            'input[type="submit"]',
+            'button:has-text("로그인")',
+            'button:has-text("Login")',
+            'button:has-text("Sign in")',
+            'a:has-text("로그인")',
+        ]
+        submitted = False
+        for sel in submit_selectors:
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() and await loc.is_visible(timeout=1500):
+                    await loc.click(timeout=3000)
+                    submitted = True
+                    logger.info("[탐색 로그인] 로그인 버튼 클릭 (selector: %s)", sel)
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+
+        if not submitted:
+            # Enter 키 폴백
+            try:
+                await pw_loc.press("Enter")
+                submitted = True
+                logger.info("[탐색 로그인] Enter 키로 제출")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[탐색 로그인] 제출 실패: %s", exc)
+                return False
+
+        await wait_for_page_ready(page)
+
+        # ── 성공 판정 ─────────────────────────────────────────────
+        after_url = page.url
+        pw_remaining = await page.locator('input[type="password"]').count()
+
+        if after_url != before_url:
+            logger.info("[탐색 로그인] URL 변경으로 로그인 성공 판정: %s → %s", before_url, after_url)
+            return True
+        if pw_remaining == 0:
+            logger.info("[탐색 로그인] 비밀번호 필드 사라짐으로 로그인 성공 판정")
+            return True
+
+        logger.warning("[탐색 로그인] 로그인 실패 (URL 그대로: %s, 비밀번호 필드 유지)", after_url)
+        return False
+
+    # ── ★ 인간 개입 포인트 ──────────────────────────────────────────
+
+    def apply_human_edits(
+        self,
+        tree: FeatureTree,
+        deletions: list[str] | None = None,
+        renames: dict[str, str] | None = None,
+    ) -> FeatureTree:
+        """
+        질문자의 수정 사항을 트리에 반영한다.
+        deletions: 삭제할 FeatureNode.id 목록
+        renames:   {FeatureNode.id: 새 이름} 매핑
+        """
+        deletions = deletions or []
+        renames = renames or {}
+
+        def visit(node: FeatureNode) -> None:
+            if node.id in deletions:
+                node.mark_deleted()
+            if node.id in renames:
+                node.rename(renames[node.id])
+            for child in node.children:
+                visit(child)
+
+        for root in tree.root_nodes:
+            visit(root)
+        return tree
+
+    def confirm_and_proceed(self, tree: FeatureTree) -> FeatureTree:
+        """질문자가 [확인/다음] 버튼을 누른 시점에 호출 -> 검수 완료 플래그를 세운다"""
+        tree.is_reviewed_by_human = True
+        return tree
+
+    def ensure_reviewed(self, tree: FeatureTree) -> None:
+        """다음 단계(TC 생성) 진입 전 가드. 검수가 안 됐으면 진입을 막는다."""
+        if not tree.is_reviewed_by_human:
+            raise HumanReviewRequiredError(
+                "기능 리스트가 인간 검수를 거치지 않았습니다. "
+                "apply_human_edits() 후 confirm_and_proceed()를 호출해야 합니다."
+            )
+
+
+def render_feature_list_for_review(tree: FeatureTree) -> str:
+    """
+    질문자에게 보여줄 기능 리스트를 텍스트 트리 형태로 렌더링한다.
+    실제 UI에서는 이 데이터를 받아 체크박스/인라인 편집 UI로 그릴 수 있다.
+    """
+    lines: list[str] = [f"[기능 리스트 초안] target_url={tree.target_url}"]
+
+    def render(node: FeatureNode, indent: int) -> None:
+        prefix = "  " * indent
+        status = " (삭제됨)" if node.is_deleted else ""
+        edited = f" [원래 이름: {node.original_name}]" if node.is_human_edited else ""
+        lines.append(f"{prefix}- [{node.level.value}] {node.name} (id={node.id}){status}{edited}")
+        for child in node.children:
+            render(child, indent + 1)
+
+    for root in tree.root_nodes:
+        render(root, 1)
+    return "\n".join(lines)
+
+
+def render_feature_list_with_numbers(tree: FeatureTree) -> tuple[str, dict[int, FeatureNode]]:
+    """
+    질문자가 콘솔에서 숫자만 입력해 삭제/수정 대상을 고를 수 있도록,
+    각 노드에 번호를 매겨 렌더링한다.
+    반환값: (출력용 텍스트, {번호: FeatureNode}) - 번호->노드 매핑은 입력 처리에 사용한다.
+    """
+    lines: list[str] = [f"[기능 리스트 초안] target_url={tree.target_url}"]
+    number_map: dict[int, FeatureNode] = {}
+    counter = [0]
+
+    def render(node: FeatureNode, indent: int) -> None:
+        counter[0] += 1
+        number = counter[0]
+        number_map[number] = node
+
+        prefix = "  " * indent
+        status = " (삭제됨)" if node.is_deleted else ""
+        edited = f" [원래 이름: {node.original_name}]" if node.is_human_edited else ""
+        lines.append(f"{prefix}[{number}] ({node.level.value}) {node.name}{status}{edited}")
+        for child in node.children:
+            render(child, indent + 1)
+
+    for root in tree.root_nodes:
+        render(root, 1)
+    return "\n".join(lines), number_map
+
+
+# 콜백 타입: UI 레이어가 검수 결과를 비동기적으로 돌려줄 때 사용할 수 있는 시그니처
+HumanReviewCallback = Callable[[FeatureTree], FeatureTree]

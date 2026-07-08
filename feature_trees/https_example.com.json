@@ -1,0 +1,53 @@
+{
+  "target_url": "https://example.com",
+  "is_reviewed_by_human": true,
+  "saved_at": "2026-06-24T14:06:14.045952",
+  "root_nodes": [
+    {
+      "id": "51cceea9",
+      "name": "정보 페이지",
+      "level": "major",
+      "url": "https://example.com/",
+      "parent_id": null,
+      "is_deleted": false,
+      "is_human_edited": false,
+      "original_name": null,
+      "children": [
+        {
+          "id": "90e80e97",
+          "name": "도메인 안내",
+          "level": "middle",
+          "url": "https://example.com/",
+          "parent_id": "51cceea9",
+          "is_deleted": false,
+          "is_human_edited": false,
+          "original_name": null,
+          "children": [
+            {
+              "id": "a44dc5ff",
+              "name": "예제용 도메인 안내 내용 조회",
+              "level": "minor",
+              "url": "https://example.com/",
+              "parent_id": "90e80e97",
+              "is_deleted": false,
+              "is_human_edited": false,
+              "original_name": null,
+              "children": []
+            },
+            {
+              "id": "76cba6f9",
+              "name": "추가 정보 링크 이동",
+              "level": "minor",
+              "url": "https://example.com/",
+              "parent_id": "90e80e97",
+              "is_deleted": false,
+              "is_human_edited": false,
+              "original_name": null,
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
