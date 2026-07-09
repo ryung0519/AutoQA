@@ -1,0 +1,68 @@
+# ──────────────────────────────────────────────────────────────────
+# AutoQA-Tree 통합 설정 파일
+#
+# 이 파일 하나만 고치면 main.py 실행 시 전체 시스템에 그대로 적용됩니다.
+# 명령줄 인자(--url, --provider 등)를 따로 주면 그 값이 이 파일보다 우선합니다.
+# ──────────────────────────────────────────────────────────────────
+
+# 테스트할 타겟 URL
+target_url: "https://example.com/"
+
+# 참고 문서는 input/document/ 폴더에 파일을 넣으면 자동으로 인식됩니다.
+# TC 형식 템플릿은 input/form/ 폴더에 넣으면 자동으로 인식됩니다.
+# (config.yaml에 별도 경로 지정 불필요)
+
+# 사용할 AI 프로바이더: mock | claude | gpt | gemini
+# mock으로 두면 API 키 없이 구조/로직만 확인할 수 있습니다.
+provider: "claude"
+
+# API 키. 비워두면(null 또는 빈 문자열) 프로바이더별 환경변수를 대신 사용합니다.
+#   claude -> ANTHROPIC_API_KEY
+#   gpt    -> OPENAI_API_KEY
+#   gemini -> GEMINI_API_KEY
+#
+api_key: ""
+
+# GPT로 전환하려면:
+# provider: "gpt"
+# api_key: "sk-proj-..."
+
+# 사용할 모델명. 비워두면 프로바이더별 기본 모델을 사용합니다.
+#   claude 기본값: claude-sonnet-4-6
+#            (Claude는 "최신 모델 자동 추적" 별칭이 없습니다. 새 모델이 나오면
+#             코드의 DEFAULT_MODEL을 갱신하거나, 여기에 새 모델명을 직접 적어주세요.)
+#   gpt    기본값: gpt-4o (system 역할 완전 지원, JSON 출력 안정적)
+#   gemini 기본값: gemini-flash-latest
+#
+#   o-series(o1/o3/o4-mini 등) 추론 모델은 system 역할 미지원으로 빈 응답이 올 수 있어
+#   사용하지 않는 것을 권장합니다.
+model: "claude-sonnet-4-6"
+
+# 브라우저를 화면에 띄워서 볼지 여부 (true면 창이 보임, false면 백그라운드 headless)
+show_browser: true
+
+# 엑셀 리포트 저장 경로. 비워두면 프로젝트 폴더 안의 outputs 폴더에 자동 저장됩니다.
+output_excel_path: ""
+
+# URL 귀속형 학습 메모리 저장 경로. 비워두면 프로젝트 폴더 안에 자동 생성됩니다.
+learned_paths_path: ""
+
+# ──────────────────────────────────────────────────────────────────
+# 타겟 웹사이트 로그인 계정 정보
+#
+# 시스템이 테스트 시작 전 이 계정으로 자동 로그인을 시도합니다.
+# (3단계의 AI 요소 인식 로직을 그대로 재사용해 아이디/비밀번호 필드를
+#  찾아 입력하고 로그인 버튼을 클릭합니다 - 사이트마다 셀렉터가 달라도 동작)
+#
+# user: 일반 계정 (필수 - 로그인이 필요 없는 사이트라면 username을 비워두세요)
+# admin: 관리자 계정 (선택 - 일반계정과 권한/기능 차이가 있을 때만 입력)
+#        admin.username이 비어 있으면 관리자 세션은 띄우지 않고 user 계정만 사용합니다.
+# ──────────────────────────────────────────────────────────────────
+accounts:
+  user:
+    username: ""
+    password: ""
+  admin:
+    username: ""
+    password: ""
+
