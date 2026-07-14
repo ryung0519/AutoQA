@@ -303,21 +303,26 @@ URL: {feature.url}
                     source_feature_name=feature.name,
                     case_key=raw.get("case_key"),
                     precondition=feature.precondition,
+                    feature_url=feature.url,
                 )
             )
         return cases
 
-    async def plan_actions(self, tc: TestCase, snapshot: PageSnapshot) -> ActionPlan:
+    async def plan_actions(self, tc: TestCase, snapshot: PageSnapshot, failure_context: str = "") -> ActionPlan:
         elements_desc = "\n".join(el.describe() for el in snapshot.elements)
         precondition_note = (
             f"\n\n[선행 조건] 이 시나리오를 실행하기 전에 반드시 완료해야 할 사전 작업:\n{tc.precondition}\n"
             "→ 위 선행 조건을 수행하는 단계를 action steps 맨 앞에 먼저 포함하세요."
             if tc.precondition else ""
         )
-        # 페이지 가시 텍스트(네비게이션 포함)를 요소 목록이 부족할 때 보조 정보로 제공
         visible_hint = ""
         if snapshot.visible_text:
             visible_hint = f"\n\n현재 페이지 가시 텍스트(메뉴·버튼명 참고용):\n{snapshot.visible_text[:2000]}"
+        failure_note = (
+            f"\n\n[이전 시도 실패 정보]\n{failure_context}\n"
+            "→ 위 실패를 참고해 다른 요소명, 다른 접근 순서, 또는 대안 경로로 새로운 plan을 작성하세요."
+            if failure_context else ""
+        )
 
         system = (
             "당신은 웹 페이지에서 테스트 시나리오를 실행하는 QA 자동화 에이전트입니다. "
@@ -327,13 +332,14 @@ URL: {feature.url}
             "element_index=-1은 요소 목록에 없고 클릭 후에만 나타나는 서브메뉴·팝업 항목에만 사용하세요. "
             "요소 목록에 없는 항목이라도 가시 텍스트(네비게이션 메뉴)에 해당 이름이 있으면 "
             "element_index=-1과 element_name으로 steps에 포함하세요. "
+            "이전 시도 실패 정보가 있으면 반드시 다른 방식으로 접근하세요. "
             "steps가 하나라도 있으면 is_confident를 반드시 true로 설정하세요. "
             "steps 배열이 완전히 비어 있을 때만 is_confident를 false로 설정하세요. "
             "JSON만 응답하세요."
         )
         user_prompt = f"""시나리오: {tc.scenario}
 입력값: {tc.input_data}
-기대 출력: {tc.expected_output}{precondition_note}
+기대 출력: {tc.expected_output}{precondition_note}{failure_note}
 
 현재 페이지 URL: {snapshot.url}
 현재 페이지 요소 목록 (index 번호로 참조):

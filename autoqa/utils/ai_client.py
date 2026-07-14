@@ -109,10 +109,11 @@ class AIClient(ABC):
 
     # ── 3단계: 실제 클릭/실행 ───────────────────────────────────────
     @abstractmethod
-    async def plan_actions(self, tc: TestCase, snapshot: PageSnapshot) -> ActionPlan:
+    async def plan_actions(self, tc: TestCase, snapshot: PageSnapshot, failure_context: str = "") -> ActionPlan:
         """
         3단계: TC 시나리오/입력값과 현재 페이지의 요소 목록(snapshot)을 보고
         "어떤 요소를 어떻게 조작해야 하는지"를 ActionPlan으로 돌려준다.
+        failure_context: 이전 시도 실패 정보 — reflection loop 재시도 시 전달.
         매칭에 확신이 없으면 ActionPlan.is_confident=False를 반환해야 하며,
         이 경우 실행기는 클릭을 시도하지 않고 BLOCKED 처리한다.
         """
@@ -309,7 +310,7 @@ class MockAIClient(AIClient):
 
     LOGIN_RELATED_KEYWORDS = ["로그인", "아이디", "비밀번호", "login", "id", "password"]
 
-    async def plan_actions(self, tc: TestCase, snapshot: PageSnapshot) -> ActionPlan:
+    async def plan_actions(self, tc: TestCase, snapshot: PageSnapshot, failure_context: str = "") -> ActionPlan:
         """
         mock 한계 고지: 실제 LLM은 시나리오 의미와 페이지 맥락을 종합적으로 추론해
         "이 페이지가 시나리오와 맞는 화면인지"까지 판단하지만, 이 mock은 단순 키워드

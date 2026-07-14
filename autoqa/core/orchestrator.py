@@ -16,6 +16,8 @@ ExcelReporter, HIRAgent)을 직접 구현하지 않고 "지휘"만 한다 - 단�
 
 from __future__ import annotations
 
+import dataclasses
+import json
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -25,6 +27,7 @@ from autoqa.core.models import (
     FeatureNode,
     FeatureTree,
     SessionContext,
+    TestCase,
     TestResult,
     WorkflowContext,
     WorkflowStage,
@@ -148,6 +151,7 @@ class AutoQATreeOrchestrator:
         on_remote_control_needed: RemoteControlCallback,
         output_excel_path: str = "/mnt/user-data/outputs/autoqa_report.xlsx",
         sessions: list[SessionContext] | None = None,
+        initial_test_cases: list[TestCase] | None = None,
     ) -> WorkflowContext:
         """
         2_run_tests.py에서 사용하는 진입점.
@@ -165,10 +169,24 @@ class AutoQATreeOrchestrator:
         if reset_count:
             logger.info("타겟 URL 변경 감지: 과거 학습 기억 %d건 리셋됨", reset_count)
 
+        _tc_save_path = Path(output_excel_path).parent / "test_cases.json"
+
         try:
-            ctx.stage = WorkflowStage.TC_GENERATION
-            initial_tcs = await self._stage_3_tc_generation(feature_tree)
-            ctx.test_cases = list(initial_tcs)
+            if initial_test_cases is not None:
+                ctx.stage = WorkflowStage.TC_GENERATION
+                ctx.test_cases = list(initial_test_cases)
+                logger.info("[2단계] TC 생성 건너뜀 — 기존 TC %d건 재사용", len(ctx.test_cases))
+            else:
+                ctx.stage = WorkflowStage.TC_GENERATION
+                initial_tcs = await self._stage_3_tc_generation(feature_tree)
+                ctx.test_cases = list(initial_tcs)
+                # 다음 실행에서 재사용할 수 있도록 저장
+                _tc_save_path.parent.mkdir(parents=True, exist_ok=True)
+                _tc_save_path.write_text(
+                    json.dumps([dataclasses.asdict(tc) for tc in ctx.test_cases], ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                logger.info("[2단계] TC %d건 저장: %s", len(ctx.test_cases), _tc_save_path)
 
             # ── 동적 발견 루프 ───────────────────────────────────────────
             # 매 라운드: TC 실행 → PASS 후 신규 기능 탐색 → 신규 TC 생성 → 반복

@@ -36,6 +36,9 @@ from autoqa.utils.logger import get_logger
 logger = get_logger(__name__)
 
 MAX_PLANNING_ATTEMPTS = 1
+SCREENSHOT_ROOT = Path("outputs/screenshots")
+STATE_SCREENSHOT_DIR = SCREENSHOT_ROOT / "states"
+DEFECT_SCREENSHOT_DIR = SCREENSHOT_ROOT / "defects"
 
 
 class CrossSessionRunner:
@@ -242,10 +245,17 @@ class CrossSessionRunner:
         secondary_pages = list(pages.values())[1:]
 
         try:
-            await primary_page.goto(target_url)
-            await wait_for_page_ready(primary_page)
+            # feature_url이 있으면 해당 기능 URL로 직접 이동, 없으면 target_url
+            nav_url = tc.feature_url or target_url
+            try:
+                await primary_page.goto(nav_url, timeout=15000)
+                await wait_for_page_ready(primary_page)
+            except Exception:  # noqa: BLE001
+                if nav_url != target_url:
+                    await primary_page.goto(target_url)
+                    await wait_for_page_ready(primary_page)
 
-            # 로그인 페이지 감지 → 자동 재로그인
+            # 로그인 페이지 감지 → 자동 재로그인 후 feature_url로 재이동
             pw_count = await primary_page.locator('input[type="password"]').count()
             if pw_count > 0 and sessions:
                 primary_sess = sessions[0]
@@ -253,10 +263,17 @@ class CrossSessionRunner:
                     logger.warning("[TC %s] 로그인 페이지 감지 - 재로그인 시도 (%s)", tc.tc_id, primary_sess.name)
                     relogin_result = await self._login_session_if_needed(primary_page, target_url, primary_sess)
                     logger.info("[TC %s] 재로그인 결과: %s", tc.tc_id, relogin_result)
+                    # 로그인 후 원래 목적지(feature_url)로 재이동
+                    if nav_url != target_url:
+                        try:
+                            await primary_page.goto(nav_url, timeout=10000)
+                            await wait_for_page_ready(primary_page)
+                        except Exception:  # noqa: BLE001
+                            pass
 
             popup_event = await self._handle_unexpected_popup(primary_page)
             if popup_event and popup_event.resolution == PopupResolution.FAILED_AND_SKIPPED:
-                ss_popup = await self._take_unique_screenshot(primary_page, tc.tc_id, "popup_blocked")
+                ss_popup = await self._take_unique_screenshot(primary_page, is_defect=True)
                 return TestResult(
                     tc=tc,
                     status=TestResultStatus.BLOCKED,
@@ -344,22 +361,27 @@ class CrossSessionRunner:
 
     # ── 스크린샷 촬영 ────────────────────────────────────────────────
 
-    async def _take_unique_screenshot(self, page: Page, tc_id: str, label: str) -> str | None:
+    async def _take_unique_screenshot(self, page: Page, is_defect: bool = False) -> str | None:
         """현재 화면을 PNG로 저장한다. 이전에 찍은 것과 동일한 화면이면 저장하지 않고 None 반환."""
         try:
             png_bytes = await page.screenshot(full_page=False)
         except Exception:
             return None
 
-        img_hash = hashlib.md5(png_bytes).hexdigest()
+        hash_scope = "defect" if is_defect else "state"
+        img_hash = f"{hash_scope}:{hashlib.md5(png_bytes).hexdigest()}"
         if img_hash in self._screenshot_hashes:
             return None
         self._screenshot_hashes.add(img_hash)
 
-        screenshots_dir = Path("outputs/screenshots")
+        screenshots_dir = DEFECT_SCREENSHOT_DIR if is_defect else STATE_SCREENSHOT_DIR
         screenshots_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = screenshots_dir / f"{tc_id}_{label}_{ts}.png"
+        ts = datetime.now().strftime("%Y-%m-%d %H %M %S")
+        path = screenshots_dir / f"{ts}.png"
+        suffix = 1
+        while path.exists():
+            path = screenshots_dir / f"{ts}_{suffix:03d}.png"
+            suffix += 1
         path.write_bytes(png_bytes)
         return str(path)
 
@@ -376,7 +398,7 @@ class CrossSessionRunner:
         반환: (status, observation, reproduction_path, after_snapshot, ss_before, ss_after)
         """
         before_snapshot = await capture_snapshot(page)
-        ss_before = await self._take_unique_screenshot(page, tc.tc_id, "before")
+        ss_before = await self._take_unique_screenshot(page)
         elem_names = ", ".join(f"[{e.index}]{e.name}" for e in before_snapshot.elements[:15])
         logger.info(
             "[TC %s] plan_actions 시작 — URL: %s / 추출 요소 수: %d / 앞15개: %s",
@@ -385,27 +407,53 @@ class CrossSessionRunner:
 
         plan: ActionPlan = await self._ai_client.plan_actions(tc, before_snapshot)
         if not plan.steps:
+            # 1차 실패 → reflection: 현재 페이지 상태를 다시 찍어 재시도
             reason = plan.reasoning or "실행 가능한 단계 없음"
-            logger.warning("[TC %s] BLOCKED — steps 없음: %s", tc.tc_id, reason)
-            reproduction_path.append(
-                f"2.AI가 실행 가능한 단계를 찾지 못함 (사유: {reason})"
+            logger.info("[TC %s] 1차 플래닝 실패 (%s) → reflection 재시도", tc.tc_id, reason)
+            fresh_snapshot = await capture_snapshot(page)
+            plan = await self._ai_client.plan_actions(
+                tc, fresh_snapshot,
+                failure_context=f"steps가 비어 있었음. 사유: {reason}",
             )
-            ss_after = await self._take_unique_screenshot(page, tc.tc_id, "blocked")
-            return TestResultStatus.BLOCKED, "AI가 실행 단계를 생성하지 못함", reproduction_path, None, ss_before, ss_after
+            if not plan.steps:
+                reason2 = plan.reasoning or "실행 가능한 단계 없음"
+                logger.warning("[TC %s] BLOCKED — 재시도 후에도 steps 없음: %s", tc.tc_id, reason2)
+                reproduction_path.append(f"2.AI 재시도 후에도 실행 단계 없음 (사유: {reason2})")
+                ss_after = await self._take_unique_screenshot(page, is_defect=True)
+                return TestResultStatus.BLOCKED, "AI가 재시도 후에도 실행 단계를 생성하지 못함", reproduction_path, None, ss_before, ss_after
+            before_snapshot = fresh_snapshot
+
         if not plan.is_confident:
             logger.info("[TC %s] AI 확신 부족이나 단계(%d개) 존재 → 실행 시도", tc.tc_id, len(plan.steps))
 
         try:
             await self._execute_action_plan(page, before_snapshot, plan, reproduction_path)
         except ActionExecutionError as exc:
-            logger.warning("[TC %s] 액션 실행 실패: %s", tc.tc_id, exc)
-            reproduction_path.append(f"실행 실패: {exc}")
-            ss_after = await self._take_unique_screenshot(page, tc.tc_id, "blocked")
-            return TestResultStatus.BLOCKED, f"계획된 액션 실행 중 요소를 찾지 못함: {exc}", reproduction_path, None, ss_before, ss_after
+            # 실행 실패 → reflection: 현재 페이지 상태로 재계획
+            logger.info("[TC %s] 액션 실행 실패: %s → reflection 재시도", tc.tc_id, exc)
+            fresh_snapshot = await capture_snapshot(page)
+            retry_plan = await self._ai_client.plan_actions(
+                tc, fresh_snapshot,
+                failure_context=f"'{exc}' 오류 발생. 현재 페이지 상태를 보고 다른 방법으로 시도하세요.",
+            )
+            if not retry_plan.steps:
+                reproduction_path.append(f"실행 재시도 실패: {exc}")
+                ss_after = await self._take_unique_screenshot(page, is_defect=True)
+                return TestResultStatus.BLOCKED, f"재시도 후에도 액션 실행 실패: {exc}", reproduction_path, None, ss_before, ss_after
+            try:
+                await self._execute_action_plan(page, fresh_snapshot, retry_plan, reproduction_path)
+            except ActionExecutionError as exc2:
+                logger.warning("[TC %s] 재시도도 실패: %s", tc.tc_id, exc2)
+                reproduction_path.append(f"실행 재시도 실패: {exc2}")
+                ss_after = await self._take_unique_screenshot(page, is_defect=True)
+                return TestResultStatus.BLOCKED, f"재시도 후에도 액션 실행 실패: {exc2}", reproduction_path, None, ss_before, ss_after
 
         after_snapshot = await capture_snapshot(page)
-        ss_after = await self._take_unique_screenshot(page, tc.tc_id, "after")
         judgement = await self._ai_client.judge_execution_result(tc, before_snapshot, after_snapshot)
+        ss_after = await self._take_unique_screenshot(
+            page,
+            is_defect=judgement.status in {TestResultStatus.FAIL, TestResultStatus.BLOCKED},
+        )
         reproduction_path.append(f"{len(reproduction_path) + 1}.결과 확인: {judgement.observation}")
 
         return judgement.status, judgement.observation, reproduction_path, after_snapshot, ss_before, ss_after

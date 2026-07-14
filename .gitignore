@@ -47,3 +47,4 @@ input/form/*
 # ──────────────────────────────────────────────────────────────────
 feature_trees/*.json
 !feature_trees/https_example.com.json
+config.yaml

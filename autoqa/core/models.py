@@ -172,6 +172,7 @@ class TestCase:
     source_feature_name: Optional[str] = None
     case_key: Optional[str] = None  # "normal" / "boundary" / "missing_required" / "sql_injection" / "xss" / "invalid_extension"
     precondition: str = ""           # TC 실행 전 완료되어야 할 선행 조건 (FeatureNode에서 전파)
+    feature_url: Optional[str] = None  # 이 TC의 기능이 위치한 URL — 실행 전 직접 이동에 사용
 
     LINE_BREAK_DELIMITER = ";"  # 기획서 규칙: 셀 내 줄바꿈은 세미콜론으로 처리
 

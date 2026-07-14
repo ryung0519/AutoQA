@@ -17,13 +17,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
+import json
 
 from pathlib import Path
 
 from autoqa.ai_providers.factory import create_ai_client
 from autoqa.config_loader import DEFAULT_OUTPUT_EXCEL_PATH, apply_cli_overrides, build_sessions, load_config
 from autoqa.utils.doc_reader import build_reference_content, scan_directory, scan_document_entries
-from autoqa.core.models import BlockedTask
+from autoqa.core.models import BlockedTask, TestCase
 from autoqa.core.orchestrator import AutoQATreeOrchestrator
 from autoqa.modules.excel_reporter import import_feature_list_excel
 from autoqa.modules.tree_explorer import HumanReviewRequiredError
@@ -62,6 +64,10 @@ def parse_cli_overrides() -> argparse.Namespace:
     parser.add_argument(
         "--show-browser", dest="show_browser", action="store_const", const=True, default=None,
         help="브라우저 창을 화면에 띄워서 실행 (config.yaml의 show_browser를 덮어씀)",
+    )
+    parser.add_argument(
+        "--reuse-tc", dest="reuse_tc", action="store_true", default=False,
+        help="TC 생성을 건너뛰고 outputs/test_cases.json의 기존 TC를 그대로 사용",
     )
     return parser.parse_args()
 
@@ -144,12 +150,24 @@ async def main() -> None:
         headless_browser=not config.show_browser,
     )
 
+    # --reuse-tc: TC 생성 건너뛰고 저장된 TC 재사용
+    initial_test_cases: list[TestCase] | None = None
+    tc_save_path = Path(DEFAULT_OUTPUT_EXCEL_PATH).parent / "test_cases.json"
+    if args.reuse_tc:
+        if not tc_save_path.exists():
+            print(f"\n[오류] --reuse-tc 옵션을 사용하려면 먼저 TC를 생성해야 합니다: {tc_save_path}")
+            return
+        raw_tcs = json.loads(tc_save_path.read_text(encoding="utf-8"))
+        initial_test_cases = [TestCase(**item) for item in raw_tcs]
+        logger.info("--reuse-tc: 기존 TC %d건 로드 완료 (%s)", len(initial_test_cases), tc_save_path)
+
     try:
         ctx = await orchestrator.run_test_phase(
             feature_tree=feature_tree,
             on_remote_control_needed=console_remote_control,
             output_excel_path=config.output_excel_path,
             sessions=sessions,
+            initial_test_cases=initial_test_cases,
         )
     except HumanReviewRequiredError:
         print("\n" + "=" * 70)

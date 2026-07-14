@@ -32,10 +32,6 @@ SCENARIO_SUFFIX_PATTERN = re.compile(r"확인$")
 EXPECTED_SUFFIX_PATTERN = re.compile(r"확인함$")
 
 
-class TCFormatError(Exception):
-    """생성된 TC가 포맷 가이드라인(어미 규칙 등)을 위반했을 때 발생"""
-
-
 class TCGenerator:
     """2단계 모듈: 확정된 기능 리스트를 받아 엑셀 네이티브 TC 목록을 생성한다"""
 
@@ -105,17 +101,15 @@ class TCGenerator:
 
     @staticmethod
     def _validate_format(tc: TestCase) -> None:
-        """포맷 가이드라인(어미 규칙) 위반 시 예외를 던진다."""
+        """포맷 가이드라인(어미 규칙) 위반 시 경고만 남기고 계속 진행한다."""
         if not SCENARIO_SUFFIX_PATTERN.search(tc.scenario):
             logger.warning(
                 "[포맷 경고] [%s] 시나리오 어미 불일치: '%s'", tc.tc_id, tc.scenario[-30:]
             )
-            raise TCFormatError(f"[{tc.tc_id}] 시나리오 어미 불일치: {tc.scenario}")
         if not EXPECTED_SUFFIX_PATTERN.search(tc.expected_output):
             logger.warning(
                 "[포맷 경고] [%s] 기대출력 어미 불일치: '%s'", tc.tc_id, tc.expected_output[-30:]
             )
-            raise TCFormatError(f"[{tc.tc_id}] 기대출력 어미 불일치: {tc.expected_output}")
 
 
 def join_multiline_cell(lines: list[str]) -> str:
