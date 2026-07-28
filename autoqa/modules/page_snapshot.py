@@ -233,12 +233,13 @@ async def _extract_nav_structure(page: Page) -> str:
         text = item.get("text", "").strip()
         if not text or text in seen:
             continue
+        # 섹션 제목(heading)은 클릭 불가 요소이므로 제외 — AI가 잘못 클릭 시도하는 것을 방지
+        if item.get("kind") == "heading":
+            continue
         seen.add(text)
         x = item.get("x", 0)
         position = "우측" if x > 800 else ("좌측" if x < 300 else "중앙")
-        kind = item.get("kind", "nav")
-        prefix = "[제목]" if kind == "heading" else f"[{position} x={x}]"
-        lines.append(f"{prefix} {text}")
+        lines.append(f"[{position} x={x}] {text}")
 
     return "\n".join(lines[:100])  # 최대 100개 항목
 

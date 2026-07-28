@@ -36,6 +36,22 @@ from autoqa.utils.logger import get_logger
 logger = get_logger(__name__)
 
 MAX_PLANNING_ATTEMPTS = 1
+
+
+async def _resolve_if_label(page: Page, loc):
+    """locator가 <label> 태그이면 for 속성의 input으로 대체 반환. 아니면 그대로 반환. 사용 불가면 None."""
+    try:
+        tag = await loc.evaluate("el => el.tagName.toLowerCase()")
+        if tag == "label":
+            for_id = await loc.get_attribute("for")
+            if for_id:
+                target = page.locator(f"#{for_id}").first
+                if await target.count() > 0:
+                    return target
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    return loc
 SCREENSHOT_ROOT = Path("outputs/screenshots")
 STATE_SCREENSHOT_DIR = SCREENSHOT_ROOT / "states"
 DEFECT_SCREENSHOT_DIR = SCREENSHOT_ROOT / "defects"
@@ -511,10 +527,19 @@ class CrossSessionRunner:
                 await self._perform_action(locator, step)
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
-                # label 요소를 fill 하려다 실패 → label의 for 속성으로 input 찾아 재시도
                 if step.action == ActionType.FILL and (
                     "not an <input>" in err or "not a " in err
                 ):
+                    # <select> 요소 → select_option으로 자동 전환
+                    try:
+                        tag = await locator.evaluate("el => el.tagName.toLowerCase()")
+                        if tag == "select":
+                            await locator.select_option(step.value or "", timeout=5000)
+                            reproduction_path.append(f"{step_no}.{step.description or step.action.value}")
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # label 요소를 fill 하려다 실패 → label의 for 속성으로 input 찾아 재시도
                     try:
                         for_attr = await locator.get_attribute("for")
                         if for_attr:
@@ -541,11 +566,15 @@ class CrossSessionRunner:
         # 1) 정확한 innerText
         loc = page.get_by_text(search_text, exact=True).first
         if await loc.count() > 0:
-            return loc
+            resolved = await _resolve_if_label(page, loc)
+            if resolved:
+                return resolved
         # 2) 부분 innerText
         loc = page.get_by_text(search_text, exact=False).first
         if await loc.count() > 0:
-            return loc
+            resolved = await _resolve_if_label(page, loc)
+            if resolved:
+                return resolved
         # 3) ARIA role + name (aria-label 속성만 있고 innerText 없는 버튼/링크 대응)
         for role in (
             "button", "link", "menuitem", "tab", "option",
@@ -661,7 +690,12 @@ class CrossSessionRunner:
                 err = str(exc)
                 if "outside of the viewport" in err:
                     await locator.scroll_into_view_if_needed(timeout=3000)
-                    await locator.click(timeout=5000)
+                    try:
+                        await locator.click(timeout=5000)
+                    except Exception:  # noqa: BLE001
+                        await locator.click(timeout=5000, force=True)
+                elif "intercepts pointer events" in err:
+                    await locator.click(timeout=5000, force=True)
                 else:
                     raise
         elif step.action == ActionType.FILL:

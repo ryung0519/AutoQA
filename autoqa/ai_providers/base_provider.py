@@ -328,11 +328,13 @@ URL: {feature.url}
             "당신은 웹 페이지에서 테스트 시나리오를 실행하는 QA 자동화 에이전트입니다. "
             "주어진 시나리오/입력값과 현재 페이지의 요소 목록 및 가시 텍스트를 보고 실행 계획을 세우세요. "
             "선행 조건이 있으면 그 단계를 먼저 수행하는 steps를 포함하세요. "
+            "【중요 — 메뉴명 불일치】시나리오/입력값에 언급된 메뉴명(예: '사고관리', '수색구조')이 "
+            "실제 UI 버튼/링크 텍스트와 다를 수 있습니다. '사고관리'같은 카테고리명은 클릭 불가한 "
+            "섹션 제목일 수 있으므로, 요소 목록에서 의미상 가장 가까운 실제 버튼/링크를 대신 사용하세요. "
+            "예) 시나리오에 '사고관리 메뉴로 이동' → 요소 목록의 '사고 등록'[0] 또는 '사고 목록'[1] 선택. "
             "【중요】현재 요소 목록에 이미 있는 항목은 반드시 해당 element_index 번호를 사용하세요. "
             "element_index=-1은 요소 목록에 없고 클릭 후에만 나타나는 서브메뉴·팝업 항목에만 사용하세요. "
-            "요소 목록에 없는 항목이라도 가시 텍스트(네비게이션 메뉴)에 해당 이름이 있으면 "
-            "element_index=-1과 element_name으로 steps에 포함하세요. "
-            "이전 시도 실패 정보가 있으면 반드시 다른 방식으로 접근하세요. "
+            "이전 시도 실패 정보가 있으면 반드시 다른 요소명이나 다른 접근법을 사용하세요. "
             "steps가 하나라도 있으면 is_confident를 반드시 true로 설정하세요. "
             "steps 배열이 완전히 비어 있을 때만 is_confident를 false로 설정하세요. "
             "JSON만 응답하세요."
@@ -364,19 +366,44 @@ URL: {feature.url}
         data = extract_json(raw)
         return self._parse_action_plan(data)
 
-    @staticmethod
-    def _parse_action_plan(data: dict) -> ActionPlan:
-        steps = [
-            ActionStep(
+    # AI가 반환하는 비표준 액션 타입 → 표준 타입으로 매핑 (None이면 스킵)
+    _ACTION_ALIASES: dict[str, ActionType | None] = {
+        "navigate": ActionType.CLICK,
+        "visit": ActionType.CLICK,
+        "verify": None,
+        "verify_text": None,
+        "verify_options": None,
+        "inspect": None,
+        "validate": None,
+        "assert_invisible": None,
+        "wait": None,
+        "wait_for_update": None,
+        "scroll_wheel": None,
+        "wheel": None,
+        "drag_and_wheel": None,
+        "adjust_zoom": None,
+    }
+
+    @classmethod
+    def _parse_action_plan(cls, data: dict) -> ActionPlan:
+        steps: list[ActionStep] = []
+        for s in data.get("steps", []):
+            raw_action = s.get("action", "")
+            try:
+                action = ActionType(raw_action)
+            except ValueError:
+                mapped = cls._ACTION_ALIASES.get(raw_action)
+                if mapped is None:
+                    logger.debug("[ActionType 스킵] '%s' — 지원하지 않는 액션 타입", raw_action)
+                    continue
+                action = mapped
+            steps.append(ActionStep(
                 element_index=int(s.get("element_index", -1)),
-                action=ActionType(s["action"]),
+                action=action,
                 value=s.get("value"),
                 description=s.get("description", ""),
                 element_name=s.get("element_name", ""),
-            )
-            for s in data.get("steps", [])
-        ]
-        # steps가 있으면 is_confident default를 True로
+            ))
         default_confident = len(steps) > 0
         return ActionPlan(
             steps=steps,
