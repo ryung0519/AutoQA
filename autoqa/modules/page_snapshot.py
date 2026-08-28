@@ -119,14 +119,25 @@ async def _extract_interactive_elements(page: Page) -> list[PageElement]:
 
         visit(tree)
 
-    # 접근성 트리가 비어 있거나 너무 적으면 JS로 직접 추출 (ARIA 레이블 없는 커스텀 컴포넌트 대응)
-    if len(elements) < 5:
-        js_elements = await _extract_elements_via_js(page)
-        existing_names = {el.name for el in elements}
-        for el in js_elements:
-            if el.name not in existing_names and len(elements) < MAX_ELEMENTS:
-                el.index = len(elements)
-                elements.append(el)
+    # 접근성 트리에 표준 요소가 충분히 잡혀도, div/span 기반 커스텀 버튼은 누락될 수 있다.
+    # 예전에는 요소가 5개 미만일 때만 JS 폴백을 실행해서 규모가 큰 실제 화면일수록
+    # 오히려 커스텀 메뉴가 스냅샷에서 빠지고 BLOCKED가 대량 발생했다.
+    js_elements = await _extract_elements_via_js(page)
+    existing = {(el.role, el.name.casefold()) for el in elements}
+    existing_names = {el.name.casefold() for el in elements}
+    for el in js_elements:
+        key = (el.role, el.name.casefold())
+        # 접근성 트리의 role(button 등)와 DOM tag(div 등)가 달라도 같은 이름이면
+        # 동일 요소로 본다. 단, 같은 이름의 입력 필드와 버튼은 둘 다 보존한다.
+        duplicate_name = el.name.casefold() in existing_names
+        if key in existing or (duplicate_name and not el.editable):
+            continue
+        if len(elements) >= MAX_ELEMENTS:
+            break
+        el.index = len(elements)
+        elements.append(el)
+        existing.add(key)
+        existing_names.add(el.name.casefold())
 
     return elements
 

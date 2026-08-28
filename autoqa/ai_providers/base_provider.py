@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
+from urllib.parse import urlparse
 
 from autoqa.core.models import (
     ActionPlan,
@@ -33,6 +34,68 @@ from autoqa.utils.ai_client import (
 from autoqa.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# 참고문서(최대 2만 자), 지시문, JSON 출력 공간을 제외하고 페이지 본문에 할당할
+# 보수적인 입력 예산. 한국어는 문자 대비 토큰 비율이 높아 128k 모델에도 여유를 둔다.
+MAX_CLASSIFICATION_PAGE_CHARS = 72_000
+MAX_CLASSIFICATION_TEXT_PER_PAGE = 1_200
+
+
+def _snapshot_structure_key(snapshot: PageSnapshot) -> tuple:
+    """URL/레코드 값이 아니라 화면의 상호작용 구조를 나타내는 비교 키."""
+    def stable(value: str) -> str:
+        value = value.casefold().strip()
+        value = re.sub(r"\b\d+\b", "{n}", value)
+        return re.sub(r"\s+", " ", value)[:120]
+
+    elements = tuple(
+        (element.role.casefold(), stable(element.name), bool(element.editable))
+        for element in snapshot.elements
+    )
+    return elements or (stable(snapshot.title), stable(snapshot.visible_text[:500]))
+
+
+def select_classification_snapshots(
+    snapshots: list[PageSnapshot],
+    char_budget: int = MAX_CLASSIFICATION_PAGE_CHARS,
+) -> list[PageSnapshot]:
+    """구조 중복을 제거하고 기능성이 높은 대표 화면을 입력 예산 내에서 고른다."""
+    unique: list[tuple[int, PageSnapshot]] = []
+    seen_structures: set[tuple] = set()
+    for order, snapshot in enumerate(snapshots):
+        structure = _snapshot_structure_key(snapshot)
+        if structure in seen_structures:
+            continue
+        seen_structures.add(structure)
+        unique.append((order, snapshot))
+
+    action_words = (
+        "login", "signin", "list", "index", "insert", "create", "add",
+        "update", "edit", "detail", "view", "register", "manage",
+    )
+
+    def priority(item: tuple[int, PageSnapshot]) -> tuple[int, int, int]:
+        order, snapshot = item
+        path = urlparse(snapshot.url).path.casefold()
+        action_score = sum(word in path for word in action_words)
+        nav_score = int("[네비게이션 메뉴]" in snapshot.visible_text)
+        return action_score, nav_score, min(len(snapshot.elements), 100) - order // 20
+
+    selected: list[tuple[int, PageSnapshot]] = []
+    used_chars = 0
+    for item in sorted(unique, key=priority, reverse=True):
+        snapshot = item[1]
+        estimated = len(snapshot.url) + len(snapshot.title) + min(
+            len(snapshot.visible_text), MAX_CLASSIFICATION_TEXT_PER_PAGE
+        ) + 80
+        if selected and used_chars + estimated > char_budget:
+            continue
+        selected.append(item)
+        used_chars += estimated
+
+    # 프롬프트에서 페이지 번호와 탐색 흐름이 자연스럽도록 원래 순서로 복원한다.
+    selected.sort(key=lambda item: item[0])
+    return [snapshot for _, snapshot in selected]
 
 
 class LLMResponseParseError(Exception):
@@ -87,6 +150,13 @@ class BaseLLMProvider(AIClient, ABC):
     async def classify_site_structure(
         self, target_url: str, page_snapshots: list[PageSnapshot]
     ) -> SiteExplorationResult:
+        original_count = len(page_snapshots)
+        page_snapshots = select_classification_snapshots(page_snapshots)
+        logger.info(
+            "[AI 분류] 페이지 정리 완료: 수집 %d개 → 대표 %d개 (본문 예산 최대 %d자)",
+            original_count, len(page_snapshots), MAX_CLASSIFICATION_PAGE_CHARS,
+        )
+
         # 전체 페이지에서 발견된 UI 메뉴 항목 집계 (중복 제거)
         all_nav_items: list[str] = []
         seen_nav: set[str] = set()
@@ -110,7 +180,8 @@ class BaseLLMProvider(AIClient, ABC):
         ) if all_nav_items else ""
 
         pages_desc = "\n\n".join(
-            f"[페이지 {i+1}] url={s.url}\n제목: {s.title}\n보이는 텍스트(일부): {s.visible_text[:3000]}"
+            f"[페이지 {i+1}] url={s.url}\n제목: {s.title}\n보이는 텍스트(일부): "
+            f"{s.visible_text[:MAX_CLASSIFICATION_TEXT_PER_PAGE]}"
             for i, s in enumerate(page_snapshots)
         )
         ref_section = (

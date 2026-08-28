@@ -221,6 +221,39 @@ def test_capture_snapshot_waits_for_spa_render():
     asyncio.run(_run())
 
 
+def test_capture_snapshot_keeps_custom_controls_on_large_accessible_page():
+    """
+    표준 접근성 요소가 이미 많아도 div/span 기반 커스텀 컨트롤을 함께 수집해야 한다.
+    실제 대형 화면에서 이 컨트롤들이 빠지면 AI가 메뉴를 찾지 못해 BLOCKED가 된다.
+    """
+    async def _run():
+        from playwright.async_api import async_playwright
+
+        from autoqa.modules.page_snapshot import capture_snapshot
+
+        standard_buttons = "".join(
+            f"<button>표준 버튼 {i}</button>" for i in range(6)
+        )
+        html = (
+            f"<html><body>{standard_buttons}"
+            "<div class='menu-control' onclick='void(0)'>커스텀 사고등록</div>"
+            "</body></html>"
+        )
+
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(html)
+            snapshot = await capture_snapshot(page)
+            await browser.close()
+
+        names = [el.name for el in snapshot.elements]
+        assert "표준 버튼 0" in names
+        assert "커스텀 사고등록" in names
+
+    asyncio.run(_run())
+
+
 @pytest.mark.skip(reason="실제 외부 네트워크가 필요하며 sandbox의 egress 허용 목록에 의존적임")
 def test_tree_explorer_crawls_real_site():
     """

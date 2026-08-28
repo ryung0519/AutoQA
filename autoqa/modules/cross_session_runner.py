@@ -35,7 +35,7 @@ from autoqa.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-MAX_PLANNING_ATTEMPTS = 1
+MAX_PLANNING_ATTEMPTS = 3
 
 
 async def _resolve_if_label(page: Page, loc):
@@ -313,7 +313,9 @@ class CrossSessionRunner:
             if tc.is_negative_case is False and status == TestResultStatus.PASS:
                 self._track_ephemeral_data_if_created(tc)
 
-            detail_summary = None
+            # BLOCKED도 리포트에서 원인을 바로 확인할 수 있어야 한다. 이전에는
+            # observation을 버려 상세 결과가 공란이라 같은 문제가 반복돼도 진단이 어려웠다.
+            detail_summary = observation if status == TestResultStatus.BLOCKED else None
             additional_tcs: list[TestCase] = []
             if status == TestResultStatus.FAIL:
                 analysis = await self._ai_client.analyze_failure(
@@ -421,23 +423,44 @@ class CrossSessionRunner:
             tc.tc_id, before_snapshot.url, len(before_snapshot.elements), elem_names,
         )
 
-        plan: ActionPlan = await self._ai_client.plan_actions(tc, before_snapshot)
-        if not plan.steps:
-            # 1차 실패 → reflection: 현재 페이지 상태를 다시 찍어 재시도
-            reason = plan.reasoning or "실행 가능한 단계 없음"
-            logger.info("[TC %s] 1차 플래닝 실패 (%s) → reflection 재시도", tc.tc_id, reason)
-            fresh_snapshot = await capture_snapshot(page)
+        plan: ActionPlan | None = None
+        failure_context = ""
+        reasons: list[str] = []
+        for attempt in range(1, MAX_PLANNING_ATTEMPTS + 1):
+            if attempt > 1:
+                before_snapshot = await capture_snapshot(page)
             plan = await self._ai_client.plan_actions(
-                tc, fresh_snapshot,
-                failure_context=f"steps가 비어 있었음. 사유: {reason}",
+                tc, before_snapshot, failure_context=failure_context
             )
-            if not plan.steps:
-                reason2 = plan.reasoning or "실행 가능한 단계 없음"
-                logger.warning("[TC %s] BLOCKED — 재시도 후에도 steps 없음: %s", tc.tc_id, reason2)
-                reproduction_path.append(f"2.AI 재시도 후에도 실행 단계 없음 (사유: {reason2})")
-                ss_after = await self._take_unique_screenshot(page, is_defect=True)
-                return TestResultStatus.BLOCKED, "AI가 재시도 후에도 실행 단계를 생성하지 못함", reproduction_path, None, ss_before, ss_after
-            before_snapshot = fresh_snapshot
+            if plan.steps:
+                break
+            reason = plan.reasoning or "실행 가능한 단계 없음"
+            reasons.append(reason)
+            logger.info(
+                "[TC %s] 플래닝 %d/%d 실패 (%s)",
+                tc.tc_id, attempt, MAX_PLANNING_ATTEMPTS, reason,
+            )
+            failure_context = (
+                f"{attempt}차 계획의 steps가 비어 있었음. 사유: {reason}. "
+                "가시 텍스트와 실제 요소 이름을 다시 대조해 실행 가능한 대체 경로를 찾으세요."
+            )
+
+        if plan is None or not plan.steps:
+            final_reason = reasons[-1] if reasons else "실행 가능한 단계 없음"
+            logger.warning(
+                "[TC %s] BLOCKED — %d회 계획 후에도 steps 없음: %s",
+                tc.tc_id, MAX_PLANNING_ATTEMPTS, final_reason,
+            )
+            reproduction_path.append(
+                f"2.AI가 {MAX_PLANNING_ATTEMPTS}회 계획했으나 실행 단계 없음 "
+                f"(사유: {final_reason})"
+            )
+            ss_after = await self._take_unique_screenshot(page, is_defect=True)
+            return (
+                TestResultStatus.BLOCKED,
+                f"AI가 {MAX_PLANNING_ATTEMPTS}회 계획했으나 실행 단계를 생성하지 못함: {final_reason}",
+                reproduction_path, None, ss_before, ss_after,
+            )
 
         if not plan.is_confident:
             logger.info("[TC %s] AI 확신 부족이나 단계(%d개) 존재 → 실행 시도", tc.tc_id, len(plan.steps))
@@ -520,8 +543,32 @@ class CrossSessionRunner:
                 label = search_name
             else:
                 element = snapshot.elements[step.element_index]
-                locator = await self._resolve_locator(page, element)
-                label = element.name
+                requested_name = (step.element_name or "").strip("[]'\"‘’“” ")
+                indexed_name = element.name.strip()
+
+                # LLM이 클릭 뒤 새 화면의 index를 예상해서 반환하면 그 번호가 이전
+                # 스냅샷의 전혀 다른 요소를 가리킬 수 있다. 이름이 다를 때는 현재 DOM의
+                # element_name을 우선 사용하고, 찾지 못한 경우에만 index로 폴백한다.
+                names_match = (
+                    not requested_name
+                    or requested_name.casefold() == indexed_name.casefold()
+                    or requested_name.casefold() in indexed_name.casefold()
+                    or indexed_name.casefold() in requested_name.casefold()
+                )
+                if names_match:
+                    locator = await self._resolve_locator(page, element)
+                    label = indexed_name
+                else:
+                    try:
+                        locator = await self._find_dynamic_element(page, requested_name)
+                        label = requested_name
+                        logger.info(
+                            "[이름우선] 계획 index=%d('%s') 대신 현재 DOM의 '%s' 사용",
+                            step.element_index, indexed_name, requested_name,
+                        )
+                    except ActionExecutionError:
+                        locator = await self._resolve_locator(page, element)
+                        label = indexed_name
 
             try:
                 await self._perform_action(locator, step)

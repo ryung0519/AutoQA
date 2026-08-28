@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from typing import Callable, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 from playwright.async_api import Page, async_playwright
 
@@ -23,10 +25,70 @@ from autoqa.utils.logger import get_logger
 logger = get_logger(__name__)
 
 # 크롤링 시 방문할 최대 페이지 수 / 깊이 (프롬프트 길이와 실행 시간을 제어하기 위한 안전장치)
-MAX_PAGES_TO_VISIT = 30
-MAX_CRAWL_DEPTH = 3
+MAX_PAGES_TO_VISIT = 350
+MAX_CRAWL_DEPTH = 6
 # 로그인 후 SPA 네비게이션 탐색 시 클릭할 최대 메뉴 항목 수
-MAX_SPA_NAV_CLICKS = 20
+MAX_SPA_NAV_CLICKS = 500
+
+PAGE_TEMPLATE_CONFIRM_SAMPLES = 3
+
+_PAGING_AND_TRACKING_PARAMS = {
+    "page", "pageno", "pageindex", "pagesize", "offset", "limit",
+    "start", "rows", "ref", "referer", "fbclid", "gclid",
+}
+_SEMANTIC_PARAM_HINTS = (
+    "menu", "tab", "mode", "type", "view", "section", "action", "step",
+    "category", "kind", "screen",
+)
+
+
+def normalize_crawl_url(url: str) -> str:
+    """fragment와 범용 페이징/추적 파라미터를 제거한다."""
+    parsed = urlparse(url)
+    query: list[tuple[str, str]] = []
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        lowered = key.casefold()
+        if lowered.startswith("utm_") or lowered in _PAGING_AND_TRACKING_PARAMS:
+            continue
+        query.append((key, value))
+    query.sort(key=lambda item: (item[0].casefold(), item[1]))
+    return urlunparse((
+        parsed.scheme.casefold(), parsed.netloc.casefold(), parsed.path or "/",
+        "", urlencode(query), "",
+    ))
+
+
+def url_template_key(url: str) -> str:
+    """반복 레코드 URL을 묶되 화면 전환 가능성이 큰 파라미터 값은 보존한다."""
+    parsed = urlparse(normalize_crawl_url(url))
+    shaped: list[tuple[str, str]] = []
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        lowered = key.casefold()
+        keep_value = any(hint in lowered for hint in _SEMANTIC_PARAM_HINTS)
+        shaped.append((lowered, value if keep_value else "{value}"))
+    shaped.sort()
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", urlencode(shaped), ""))
+
+
+def page_structure_fingerprint(snapshot: PageSnapshot) -> str:
+    """데이터 값보다 제목과 상호작용 요소 구조를 중심으로 페이지 지문을 만든다."""
+    def stable_name(value: str) -> str:
+        value = value.casefold().strip()
+        value = re.sub(r"\b\d+\b", "{n}", value)
+        value = re.sub(
+            r"\b[0-9a-f]{8}-[0-9a-f-]{27,}\b", "{uuid}", value,
+            flags=re.IGNORECASE,
+        )
+        return re.sub(r"\s+", " ", value)[:120]
+
+    parts = [f"title:{stable_name(snapshot.title)}"]
+    parts.extend(
+        f"{element.role.casefold()}:{stable_name(element.name)}:{int(element.editable)}"
+        for element in snapshot.elements
+    )
+    if not snapshot.elements:
+        parts.append(f"text:{stable_name(snapshot.visible_text[:500])}")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
 class HumanReviewRequiredError(Exception):
@@ -68,6 +130,10 @@ class TreeExplorer:
         origin = urlparse(target_url).netloc
         visited: set[str] = set()
         snapshots: list[PageSnapshot] = []
+        template_fingerprints: dict[str, set[str]] = {}
+        template_samples: dict[str, int] = {}
+        collapsed_templates: set[str] = set()
+        visited_pages = 0
 
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=self._headless)
@@ -75,13 +141,16 @@ class TreeExplorer:
             try:
                 if self._session and self._session.username:
                     # 로그인 시도: 로그인 페이지 URL(target_url)은 방문 완료로 표시
-                    visited.add(target_url)
+                    visited.add(normalize_crawl_url(target_url))
                     logged_in = await self._login_direct(page, target_url)
                     if logged_in:
                         logger.info("[탐색] 로그인 성공 → 현재 URL: %s", page.url)
-                        visited.add(page.url)
+                        visited.add(normalize_crawl_url(page.url))
                         snapshot = await capture_snapshot(page)
                         snapshots.append(snapshot)
+                        template = url_template_key(page.url)
+                        template_fingerprints[template] = {page_structure_fingerprint(snapshot)}
+                        template_samples[template] = 1
 
                         # SPA 네비게이션 탐색: href 없이 JS로 화면 전환하는 메뉴 항목 클릭
                         spa_snapshots = await self._explore_spa_nav(page, origin, visited)
@@ -90,35 +159,62 @@ class TreeExplorer:
                         # 대시보드 href 링크를 BFS 큐 초기값으로 사용
                         queue: list[tuple[str, int]] = []
                         for link in snapshot.links:
-                            normalized = urljoin(page.url, link)
+                            absolute = urljoin(page.url, link)
+                            normalized = normalize_crawl_url(absolute)
                             if urlparse(normalized).netloc == origin and normalized not in visited:
                                 queue.append((normalized, 1))
                     else:
                         logger.warning("[탐색] 로그인 실패 → 비로그인 상태로 크롤링")
                         queue = [(target_url, 0)]
-                        visited.discard(target_url)
+                        visited.discard(normalize_crawl_url(target_url))
                 else:
                     queue = [(target_url, 0)]
 
-                while queue and len(snapshots) < MAX_PAGES_TO_VISIT:
+                while queue and visited_pages < MAX_PAGES_TO_VISIT:
                     url, depth = queue.pop(0)
-                    if url in visited:
+                    normalized_url = normalize_crawl_url(url)
+                    template = url_template_key(normalized_url)
+                    if normalized_url in visited or template in collapsed_templates:
                         continue
-                    visited.add(url)
+                    visited.add(normalized_url)
+                    visited_pages += 1
 
                     try:
-                        await page.goto(url, timeout=10000)
+                        await page.goto(normalized_url, timeout=10000)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("페이지 방문 실패: %s (%s)", url, exc)
                         continue
 
                     snapshot = await capture_snapshot(page)
-                    snapshots.append(snapshot)
-                    logger.info("[탐색] 페이지 수집 %d/%d: %s", len(snapshots), MAX_PAGES_TO_VISIT, url)
+                    fingerprint = page_structure_fingerprint(snapshot)
+                    fingerprints = template_fingerprints.setdefault(template, set())
+                    is_new_structure = fingerprint not in fingerprints
+                    fingerprints.add(fingerprint)
+                    template_samples[template] = template_samples.get(template, 0) + 1
 
-                    if depth < MAX_CRAWL_DEPTH:
+                    if is_new_structure:
+                        snapshots.append(snapshot)
+                        logger.info(
+                            "[탐색] 대표 페이지 수집 %d개 (방문 %d/%d): %s",
+                            len(snapshots), visited_pages, MAX_PAGES_TO_VISIT, normalized_url,
+                        )
+                    else:
+                        logger.info("[탐색] 동일 구조 페이지 제외: %s", normalized_url)
+
+                    if (
+                        template_samples[template] >= PAGE_TEMPLATE_CONFIRM_SAMPLES
+                        and len(fingerprints) == 1
+                    ):
+                        collapsed_templates.add(template)
+                        logger.info(
+                            "[탐색] 반복 페이지 템플릿 확정 (%d개 확인): %s",
+                            template_samples[template], template,
+                        )
+
+                    # 같은 구조의 레코드 페이지에서 다시 발견되는 상세 링크는 확장하지 않는다.
+                    if is_new_structure and depth < MAX_CRAWL_DEPTH:
                         for link in snapshot.links:
-                            normalized = urljoin(url, link)
+                            normalized = normalize_crawl_url(urljoin(normalized_url, link))
                             if urlparse(normalized).netloc == origin and normalized not in visited:
                                 queue.append((normalized, depth + 1))
             finally:
@@ -186,10 +282,11 @@ class TreeExplorer:
             href = item.get("href") or ""
 
             try:
-                if href and urlparse(href).netloc == origin and href not in visited:
+                normalized_href = normalize_crawl_url(href) if href else ""
+                if normalized_href and urlparse(normalized_href).netloc == origin and normalized_href not in visited:
                     # href가 있는 경우 goto로 이동
-                    await page.goto(href, timeout=8000)
-                    visited.add(href)
+                    await page.goto(normalized_href, timeout=8000)
+                    visited.add(normalized_href)
                 else:
                     # SPA: 텍스트로 요소를 찾아 클릭
                     loc = page.get_by_text(text, exact=True).first
