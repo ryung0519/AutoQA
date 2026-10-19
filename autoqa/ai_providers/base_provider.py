@@ -379,7 +379,7 @@ URL: {feature.url}
             )
         return cases
 
-    async def plan_actions(self, tc: TestCase, snapshot: PageSnapshot, failure_context: str = "") -> ActionPlan:
+    async def plan_actions(self, tc: TestCase, snapshot: PageSnapshot) -> ActionPlan:
         elements_desc = "\n".join(el.describe() for el in snapshot.elements)
         precondition_note = (
             f"\n\n[선행 조건] 이 시나리오를 실행하기 전에 반드시 완료해야 할 사전 작업:\n{tc.precondition}\n"
@@ -389,12 +389,6 @@ URL: {feature.url}
         visible_hint = ""
         if snapshot.visible_text:
             visible_hint = f"\n\n현재 페이지 가시 텍스트(메뉴·버튼명 참고용):\n{snapshot.visible_text[:2000]}"
-        failure_note = (
-            f"\n\n[이전 시도 실패 정보]\n{failure_context}\n"
-            "→ 위 실패를 참고해 다른 요소명, 다른 접근 순서, 또는 대안 경로로 새로운 plan을 작성하세요."
-            if failure_context else ""
-        )
-
         system = (
             "당신은 웹 페이지에서 테스트 시나리오를 실행하는 QA 자동화 에이전트입니다. "
             "주어진 시나리오/입력값과 현재 페이지의 요소 목록 및 가시 텍스트를 보고 실행 계획을 세우세요. "
@@ -405,14 +399,13 @@ URL: {feature.url}
             "예) 시나리오에 '사고관리 메뉴로 이동' → 요소 목록의 '사고 등록'[0] 또는 '사고 목록'[1] 선택. "
             "【중요】현재 요소 목록에 이미 있는 항목은 반드시 해당 element_index 번호를 사용하세요. "
             "element_index=-1은 요소 목록에 없고 클릭 후에만 나타나는 서브메뉴·팝업 항목에만 사용하세요. "
-            "이전 시도 실패 정보가 있으면 반드시 다른 요소명이나 다른 접근법을 사용하세요. "
             "steps가 하나라도 있으면 is_confident를 반드시 true로 설정하세요. "
             "steps 배열이 완전히 비어 있을 때만 is_confident를 false로 설정하세요. "
             "JSON만 응답하세요."
         )
         user_prompt = f"""시나리오: {tc.scenario}
 입력값: {tc.input_data}
-기대 출력: {tc.expected_output}{precondition_note}{failure_note}
+기대 출력: {tc.expected_output}{precondition_note}
 
 현재 페이지 URL: {snapshot.url}
 현재 페이지 요소 목록 (index 번호로 참조):

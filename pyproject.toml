@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoqa-tree"
+version = "0.1.0"
+description = "Website QA workflows exposed through MCP"
+requires-python = ">=3.11"
+dependencies = ["mcp>=1.26.0,<2", "openpyxl>=3.1", "PyYAML>=6", "Pillow>=10"]
+
+[project.optional-dependencies]
+gpt = ["openai>=1.50"]
+claude = ["anthropic>=0.40"]
+gemini = ["google-genai>=0.3"]
+test = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+autoqa-mcp = "autoqa.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["autoqa*"]

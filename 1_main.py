@@ -19,6 +19,7 @@ import asyncio
 
 from autoqa.ai_providers.factory import create_ai_client
 from autoqa.config_loader import apply_cli_overrides, build_sessions, load_config
+from autoqa.utils.exploration_start import choose_exploration_start
 from autoqa.utils.doc_reader import build_reference_content, scan_directory, scan_document_entries
 from autoqa.core.models import FeatureTree
 from autoqa.core.orchestrator import AutoQATreeOrchestrator
@@ -77,7 +78,15 @@ def parse_cli_overrides() -> argparse.Namespace:
         "--show-browser", dest="show_browser", action="store_const", const=True, default=None,
         help="브라우저 창을 화면에 띄워서 실행 (config.yaml의 show_browser를 덮어씀)",
     )
-    return parser.parse_args()
+    start_group = parser.add_mutually_exclusive_group()
+    start_group.add_argument("--first-click", help="로그인 후 한 번 클릭할 메뉴/버튼의 정확한 이름")
+    start_group.add_argument("--manual-start", action="store_true", help="저장된 첫 동작이 없으면 직접 한 번 클릭해 기록")
+    start_group.add_argument("--skip-first-action", action="store_true", help="설정된 첫 동작을 이번 실행에서 생략")
+    parser.add_argument("--reset-first-action", action="store_true", help="현재 사이트의 첫 동작을 초기화하고 다시 선택")
+    args = parser.parse_args()
+    if args.first_click is not None and not args.first_click.strip():
+        parser.error("--first-click에는 메뉴/버튼 이름이 필요합니다.")
+    return args
 
 
 async def main() -> None:
@@ -90,6 +99,12 @@ async def main() -> None:
         api_key=args.api_key,
         model=args.model,
         show_browser=args.show_browser,
+    )
+
+    config.exploration_start = await choose_exploration_start(
+        config.target_url, config.exploration_start,
+        first_click=args.first_click, manual=args.manual_start,
+        skip=args.skip_first_action, reset=args.reset_first_action,
     )
 
     logger.info("설정: target_url=%s, provider=%s", config.target_url, config.provider)
@@ -137,6 +152,7 @@ async def main() -> None:
         ai_client=ai_client,
         headless_browser=not config.show_browser,
         sessions=sessions,
+        exploration_start=config.exploration_start,
     )
 
     tree = await orchestrator.run_exploration_phase(

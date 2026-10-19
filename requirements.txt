@@ -1,8 +1,9 @@
-playwright>=1.45.0
+mcp>=1.26.0,<2
 openpyxl>=3.1.0
 pyyaml>=6.0.0
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
+Pillow>=10.0.0            # Windows 전체 화면(작업 표시줄 포함) 캡처
 
 # AI 프로바이더 (사용할 프로바이더만 설치하면 됨 - 전부 설치할 필요 없음)
 anthropic>=0.40.0        # --provider claude 사용 시 필요

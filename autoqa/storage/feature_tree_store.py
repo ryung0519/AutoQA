@@ -18,7 +18,9 @@ from pathlib import Path
 
 from autoqa.core.models import FeatureCategoryLevel, FeatureNode, FeatureTree
 
-DEFAULT_FEATURE_TREES_DIR = Path(__file__).parent.parent.parent / "feature_trees"
+from autoqa.paths import WORKSPACE
+
+DEFAULT_FEATURE_TREES_DIR = WORKSPACE / "feature_trees"
 
 
 class FeatureTreeNotFoundError(Exception):

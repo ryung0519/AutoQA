@@ -11,14 +11,18 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
 import re
 from typing import Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
-from playwright.async_api import Page, async_playwright
+from autoqa.modules.mcp_browser import Page, async_mcp_browser
 
 from autoqa.core.models import FeatureNode, FeatureTree, SessionContext
+from autoqa.config_loader import ExplorationStart
+from autoqa.storage.exploration_start_store import save_first_action
 from autoqa.modules.page_snapshot import capture_snapshot, wait_for_page_ready
+from autoqa.modules.screenshot_store import StateScreenshotStore, maximize_page_window
 from autoqa.utils.ai_client import AIClient, PageSnapshot
 from autoqa.utils.logger import get_logger
 
@@ -107,10 +111,13 @@ class TreeExplorer:
         ai_client: AIClient,
         headless: bool = True,
         session: Optional[SessionContext] = None,
+        exploration_start: ExplorationStart | None = None,
     ) -> None:
         self._ai_client = ai_client
-        self._headless = headless
+        self._exploration_start = exploration_start or ExplorationStart()
+        self._headless = headless and self._exploration_start.mode != "manual"
         self._session = session  # 크롤링 전 자동 로그인에 사용할 계정
+        self._state_screenshots = StateScreenshotStore(capture_desktop=not self._headless)
 
     async def explore(self, target_url: str) -> FeatureTree:
         """
@@ -135,19 +142,33 @@ class TreeExplorer:
         collapsed_templates: set[str] = set()
         visited_pages = 0
 
-        async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=self._headless)
-            page = await browser.new_page(ignore_https_errors=True)
+        async with async_mcp_browser() as pw:
+            browser = await pw.chromium.launch(
+                headless=self._headless,
+                args=["--start-maximized"] if not self._headless else None,
+            )
+            page = await browser.new_page(
+                ignore_https_errors=True, no_viewport=not self._headless
+            )
+            if not self._headless:
+                await maximize_page_window(page)
             try:
-                if self._session and self._session.username:
+                has_credentials = bool(self._session and self._session.username)
+                if has_credentials or self._exploration_start.mode != "none":
                     # 로그인 시도: 로그인 페이지 URL(target_url)은 방문 완료로 표시
                     visited.add(normalize_crawl_url(target_url))
-                    logged_in = await self._login_direct(page, target_url)
+                    if has_credentials:
+                        logged_in = await self._login_direct(page, target_url)
+                    else:
+                        await page.goto(target_url, timeout=15000)
+                        logged_in = True
                     if logged_in:
-                        logger.info("[탐색] 로그인 성공 → 현재 URL: %s", page.url)
+                        await self._apply_exploration_start(page, target_url)
+                        logger.info("[탐색] 시작 화면: %s", page.url)
                         visited.add(normalize_crawl_url(page.url))
                         snapshot = await capture_snapshot(page)
                         snapshots.append(snapshot)
+                        await self._state_screenshots.capture(page, snapshot)
                         template = url_template_key(page.url)
                         template_fingerprints[template] = {page_structure_fingerprint(snapshot)}
                         template_samples[template] = 1
@@ -164,6 +185,8 @@ class TreeExplorer:
                             if urlparse(normalized).netloc == origin and normalized not in visited:
                                 queue.append((normalized, 1))
                     else:
+                        if self._exploration_start.mode != "none":
+                            raise RuntimeError("로그인 실패로 지정한 첫 동작을 실행하지 않았습니다.")
                         logger.warning("[탐색] 로그인 실패 → 비로그인 상태로 크롤링")
                         queue = [(target_url, 0)]
                         visited.discard(normalize_crawl_url(target_url))
@@ -194,6 +217,7 @@ class TreeExplorer:
 
                     if is_new_structure:
                         snapshots.append(snapshot)
+                        await self._state_screenshots.capture(page, snapshot)
                         logger.info(
                             "[탐색] 대표 페이지 수집 %d개 (방문 %d/%d): %s",
                             len(snapshots), visited_pages, MAX_PAGES_TO_VISIT, normalized_url,
@@ -222,23 +246,57 @@ class TreeExplorer:
 
         return snapshots
 
+    async def _apply_exploration_start(self, page: Page, target_url: str | None = None) -> None:
+        """Run once after login and before the first classification snapshot."""
+        start = self._exploration_start
+        if start.mode == "none":
+            return
+        if start.mode == "manual":
+            await page.start_first_click_recording()
+            await page.bring_to_front()
+            try:
+                await asyncio.to_thread(
+                    input,
+                    "\n[첫 클릭 기록] 브라우저에서 원하는 메뉴/버튼을 한 번 클릭하세요.\n"
+                    "이후 터미널에서 Enter를 누르면 클릭을 저장하고 탐색을 시작합니다: ",
+                )
+            finally:
+                recorded = await page.finish_first_click_recording()
+            if not recorded:
+                raise RuntimeError("기록된 클릭이 없어 탐색을 중단했습니다. 메뉴/버튼을 클릭한 후 Enter를 누르세요.")
+            start = ExplorationStart("click", recorded["target"], recorded["selector"])
+            self._exploration_start = start
+        else:
+            logger.info("[첫 동작] '%s' 클릭", start.target)
+            try:
+                locator = page.locator(start.selector) if start.selector else page.action_locator(start.target)
+                await locator.click(timeout=10000)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"첫 동작 실패: '{start.target}'을 클릭하지 못해 탐색을 중단했습니다. "
+                    "이름을 확인하거나 --reset-first-action --manual-start로 다시 기록하세요."
+                ) from exc
+        await wait_for_page_ready(page)
+        if target_url:
+            save_first_action(target_url, start)
+            logger.info("[첫 동작 저장] 다음 실행부터 '%s' 자동 클릭", start.target)
+
     async def _explore_spa_nav(
         self, page: Page, origin: str, visited: set[str]
     ) -> list[PageSnapshot]:
         """
-        로그인 후 메인 페이지의 모든 클릭 가능 요소를 순회하며
+        로그인 후 메인 페이지의 링크·메뉴·탭을 순회하며
         내용이 바뀌는 경우 스냅샷을 수집한다.
 
-        특정 CSS 클래스/위치에 의존하지 않고 페이지 전체의 visible 요소를 탐색하므로
-        좌측 사이드바뿐 아니라 우측 메뉴바, 상단 탭 등 어떤 위치의 메뉴도 캡처한다.
+        일반 본문 버튼은 스냅샷으로 분류하며, 화면 발견을 위해 임의로 누르지 않는다.
         """
         home_url = page.url
         snapshots: list[PageSnapshot] = []
 
-        # ── 1. 클릭 후보 수집: 페이지의 모든 visible 인터랙티브 요소 ─────────
+        # ── 1. 내비게이션 후보 수집 (일반 저장·제출 버튼 제외) ─────────
         try:
-            raw_items: list[dict] = await page.evaluate("""() => {
-                const tags = 'a, button, [role="button"], [role="menuitem"], [role="tab"], [role="link"]';
+            raw_items: list[dict] = await page.evaluate("""(firstSelector) => {
+                const tags = 'a[href], nav button:not([type="submit"]), [role="navigation"] button:not([type="submit"]), [role="menuitem"], [role="tab"], [role="link"]';
                 return Array.from(document.querySelectorAll(tags))
                     .filter(e => {
                         const r = e.getBoundingClientRect();
@@ -248,11 +306,12 @@ class TreeExplorer:
                         text: (e.innerText || e.textContent || e.getAttribute('aria-label') || e.title || '').trim(),
                         href: e.href || '',
                         tag: e.tagName,
+                        isFirstAction: !!firstSelector && e.matches(firstSelector),
                         x: Math.round(e.getBoundingClientRect().x),
                         y: Math.round(e.getBoundingClientRect().y),
                     }))
                     .filter(e => e.text.length > 0 && e.text.length <= 30);
-            }""")
+            }""", self._exploration_start.selector)
         except Exception:  # noqa: BLE001
             return []
 
@@ -261,20 +320,22 @@ class TreeExplorer:
         candidates: list[dict] = []
         for item in raw_items:
             text = item.get("text", "").strip()
+            if item.get("isFirstAction"):
+                continue
+            if self._exploration_start.mode == "click" and text == self._exploration_start.target:
+                continue
+            if text.casefold() in {"로그아웃", "logout", "log out", "sign out"}:
+                continue
             if text and text not in seen_texts:
                 seen_texts.add(text)
                 candidates.append(item)
             if len(candidates) >= MAX_SPA_NAV_CLICKS:
                 break
 
-        logger.info("[SPA탐색] 클릭 후보 %d개 발견 (전체 위치 대상)", len(candidates))
+        logger.info("[SPA탐색] 내비게이션 후보 %d개 발견", len(candidates))
 
-        # 초기 페이지 본문 서명 (내용 변화 감지용)
-        try:
-            initial_body = await page.inner_text("body")
-        except Exception:  # noqa: BLE001
-            initial_body = ""
-        visited_signatures: set[str] = {initial_body[:300]}
+        initial_snapshot = await capture_snapshot(page)
+        visited_signatures: set[str] = {page_structure_fingerprint(initial_snapshot)}
 
         # ── 2. 각 항목 클릭 → 내용 변화 감지 → 스냅샷 수집 ────────────────
         for item in candidates:
@@ -289,28 +350,15 @@ class TreeExplorer:
                     visited.add(normalized_href)
                 else:
                     # SPA: 텍스트로 요소를 찾아 클릭
-                    loc = page.get_by_text(text, exact=True).first
-                    if not await loc.count():
-                        loc = page.get_by_text(text).first
-                    if not await loc.count():
-                        continue
-                    if not await loc.is_visible(timeout=500):
-                        continue
+                    loc = page.action_locator(text)
                     await loc.click(timeout=3000)
 
-                await wait_for_page_ready(page)
-
-                # 내용이 실질적으로 바뀐 경우에만 스냅샷 수집
-                try:
-                    new_body = await page.inner_text("body")
-                except Exception:  # noqa: BLE001
-                    new_body = ""
-
-                signature = new_body[:300]
+                snapshot = await capture_snapshot(page)
+                signature = page_structure_fingerprint(snapshot)
                 if signature not in visited_signatures:
                     visited_signatures.add(signature)
-                    snapshot = await capture_snapshot(page)
                     snapshots.append(snapshot)
+                    await self._state_screenshots.capture(page, snapshot)
                     logger.info(
                         "[SPA탐색] '%s' (x=%d,y=%d) 클릭 → 새 화면 수집 (%s)",
                         text, item.get("x", 0), item.get("y", 0), page.url,
@@ -369,20 +417,15 @@ class TreeExplorer:
             'input[type="text"][placeholder*="이메일"]',
             'input[type="text"]',   # 최후 수단: 첫 번째 텍스트 필드
         ]
-        id_filled = False
-        for sel in id_selectors:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() and await loc.is_visible(timeout=1500):
-                    await loc.fill(username, timeout=3000)
-                    id_filled = True
-                    logger.info("[탐색 로그인] 아이디 입력 완료 (selector: %s)", sel)
-                    break
-            except Exception:  # noqa: BLE001
-                continue
-
-        if not id_filled:
-            logger.warning("[탐색 로그인] 아이디 필드를 찾지 못함 — 비밀번호만 입력 시도")
+        id_locator = await page.first_visible_locator(id_selectors)
+        if id_locator is None:
+            logger.warning("[탐색 로그인] 아이디 필드를 찾지 못함")
+            return False
+        try:
+            await id_locator.fill(username, timeout=3000)
+        except Exception as exc:
+            logger.warning("[탐색 로그인] 아이디 입력 실패: %s", exc)
+            return False
 
         # ── 비밀번호 입력 ─────────────────────────────────────────
         pw_loc = page.locator('input[type="password"]').first
@@ -404,27 +447,15 @@ class TreeExplorer:
             'button:has-text("Sign in")',
             'a:has-text("로그인")',
         ]
-        submitted = False
-        for sel in submit_selectors:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() and await loc.is_visible(timeout=1500):
-                    await loc.click(timeout=3000)
-                    submitted = True
-                    logger.info("[탐색 로그인] 로그인 버튼 클릭 (selector: %s)", sel)
-                    break
-            except Exception:  # noqa: BLE001
-                continue
-
-        if not submitted:
-            # Enter 키 폴백
-            try:
+        submit_locator = await page.first_visible_locator(submit_selectors)
+        try:
+            if submit_locator is not None:
+                await submit_locator.click(timeout=3000)
+            else:
                 await pw_loc.press("Enter")
-                submitted = True
-                logger.info("[탐색 로그인] Enter 키로 제출")
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("[탐색 로그인] 제출 실패: %s", exc)
-                return False
+        except Exception as exc:
+            logger.warning("[탐색 로그인] 로그인 제출 실패: %s", exc)
+            return False
 
         await wait_for_page_ready(page)
 

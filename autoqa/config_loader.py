@@ -15,7 +15,9 @@ from pathlib import Path
 
 import yaml
 
-PROJECT_ROOT = Path(__file__).parent.parent
+from autoqa.paths import WORKSPACE
+
+PROJECT_ROOT = WORKSPACE
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.yaml"
 
 # 사용자 환경(Windows/Mac/Linux)에 관계없이 동작하도록, 기본 출력 경로는
@@ -37,6 +39,14 @@ class AccountCredentials:
 
 
 @dataclass
+class ExplorationStart:
+    """Optional first action before stage-one exploration."""
+    mode: str = "none"  # none | click | manual
+    target: str = ""
+    selector: str = ""  # Recorded from the first manual click; not user-entered JS.
+
+
+@dataclass
 class AppConfig:
     target_url: str = "https://example.com"
     provider: str = "mock"
@@ -48,6 +58,7 @@ class AppConfig:
     reference_docs: list[str] = field(default_factory=list)
     user_account: AccountCredentials = field(default_factory=AccountCredentials)
     admin_account: AccountCredentials = field(default_factory=AccountCredentials)
+    exploration_start: ExplorationStart = field(default_factory=ExplorationStart)
 
 
 class ConfigParseError(Exception):
@@ -86,7 +97,18 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     ref_docs_raw = raw.get("reference_docs") or []
     reference_docs = [str(p) for p in ref_docs_raw if p] if isinstance(ref_docs_raw, list) else []
 
+    start_raw = raw.get("exploration_start") or {}
+    if not isinstance(start_raw, dict):
+        raise ConfigParseError("exploration_start는 mode와 target을 가진 설정이어야 합니다.")
+    mode = start_raw.get("mode", "none")
+    target = start_raw.get("target", "")
+    if not isinstance(mode, str) or mode not in {"none", "click", "manual"}:
+        raise ConfigParseError("exploration_start.mode는 none, click, manual 중 하나여야 합니다.")
+    if not isinstance(target, str) or (mode == "click" and not target.strip()):
+        raise ConfigParseError("click 모드에는 exploration_start.target에 메뉴/버튼 이름을 입력하세요.")
+
     return AppConfig(
+        exploration_start=ExplorationStart(mode=mode, target=target.strip()),
         target_url=raw.get("target_url") or AppConfig.target_url,
         provider=raw.get("provider") or AppConfig.provider,
         api_key=raw.get("api_key") or None,

@@ -2,22 +2,18 @@
 3단계: 크로스 세션 실행 (실제 클릭/입력 수행)
 
 페이지 접근성 트리에서 요소를 추출하고, AI가 ActionPlan을 생성하면
-실제 page.click() / fill() 등으로 실행한다.
+Playwright MCP를 통해 실제 click() / fill() 등으로 실행한다.
 요소 매칭에 실패하거나 실행 중 예외가 발생하면 BLOCKED로 처리된다.
 """
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
 from datetime import datetime
-from pathlib import Path
 
-from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+from autoqa.modules.mcp_browser import Browser, BrowserContext, Page, async_mcp_browser
 
 from autoqa.core.models import (
     ActionPlan,
-    PageElement,
     ActionStep,
     ActionType,
     EphemeralDataRecord,
@@ -30,32 +26,15 @@ from autoqa.core.models import (
     TestResultStatus,
 )
 from autoqa.modules.page_snapshot import capture_snapshot
+from autoqa.modules.screenshot_store import (
+    StateScreenshotStore,
+    capture_defect_screenshot,
+    maximize_page_window,
+)
 from autoqa.utils.ai_client import AIClient, PageSnapshot
 from autoqa.utils.logger import get_logger
 
 logger = get_logger(__name__)
-
-MAX_PLANNING_ATTEMPTS = 3
-
-
-async def _resolve_if_label(page: Page, loc):
-    """locator가 <label> 태그이면 for 속성의 input으로 대체 반환. 아니면 그대로 반환. 사용 불가면 None."""
-    try:
-        tag = await loc.evaluate("el => el.tagName.toLowerCase()")
-        if tag == "label":
-            for_id = await loc.get_attribute("for")
-            if for_id:
-                target = page.locator(f"#{for_id}").first
-                if await target.count() > 0:
-                    return target
-            return None
-    except Exception:  # noqa: BLE001
-        pass
-    return loc
-SCREENSHOT_ROOT = Path("outputs/screenshots")
-STATE_SCREENSHOT_DIR = SCREENSHOT_ROOT / "states"
-DEFECT_SCREENSHOT_DIR = SCREENSHOT_ROOT / "defects"
-
 
 class CrossSessionRunner:
     """2개의 독립 브라우저 컨텍스트를 운용하며 TC를 실행한다."""
@@ -64,7 +43,7 @@ class CrossSessionRunner:
         self._ai_client = ai_client
         self._headless = headless
         self._ephemeral_records: list[EphemeralDataRecord] = []
-        self._screenshot_hashes: set[str] = set()  # 중복 이미지 방지용 MD5 해시 집합
+        self._state_screenshots = StateScreenshotStore(capture_desktop=not headless)
 
     async def run(
         self,
@@ -105,15 +84,22 @@ class CrossSessionRunner:
         discovered_names: set[str] = set()  # 이번 라운드 내 중복 방지
 
         login_logs: dict[str, str] = {}
-        async with async_playwright() as pw:
-            browser: Browser = await pw.chromium.launch(headless=self._headless)
+        async with async_mcp_browser() as pw:
+            browser: Browser = await pw.chromium.launch(
+                headless=self._headless,
+                args=["--start-maximized"] if not self._headless else None,
+            )
             contexts: dict[str, BrowserContext] = {}
             pages: dict[str, Page] = {}
             try:
                 for sess in sessions:
-                    ctx = await browser.new_context(ignore_https_errors=True)
+                    ctx = await browser.new_context(
+                        ignore_https_errors=True, no_viewport=not self._headless
+                    )
                     contexts[sess.name] = ctx
                     page = await ctx.new_page()
+                    if not self._headless:
+                        await maximize_page_window(page)
                     pages[sess.name] = page
 
                     login_result = await self._login_session_if_needed(page, target_url, sess)
@@ -177,18 +163,13 @@ class CrossSessionRunner:
             'input:not([type="password"]):not([type="hidden"]):not([type="checkbox"])'
             ':not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="file"])',
         ]
-        id_filled = False
-        for sel in id_selectors:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() and await loc.is_visible(timeout=1500):
-                    await loc.fill(session.username, timeout=3000)
-                    id_filled = True
-                    break
-            except Exception:  # noqa: BLE001
-                continue
-        if not id_filled:
-            logger.warning("[%s] 아이디 입력 필드를 찾지 못했습니다 (로그인 실패 가능성 높음)", session.name)
+        id_locator = await page.first_visible_locator(id_selectors)
+        if id_locator is None:
+            return f"[{session.name}] 아이디 입력 필드를 찾지 못함"
+        try:
+            await id_locator.fill(session.username, timeout=3000)
+        except Exception as exc:
+            return f"[{session.name}] 아이디 입력 실패: {exc}"
 
         # 비밀번호 입력
         pw_loc = page.locator('input[type="password"]').first
@@ -202,26 +183,18 @@ class CrossSessionRunner:
         # 로그인 버튼 클릭
         submit_selectors = [
             'button[type="submit"]', 'input[type="submit"]',
-            'button[type="button"]', 'input[type="button"]',
             '#loginBtn', '[id*="login" i]', '[name*="login" i]',
             'button:has-text("로그인")', 'button:has-text("Login")',
             'button:has-text("Sign in")', 'a:has-text("로그인")',
         ]
-        submitted = False
-        for sel in submit_selectors:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() and await loc.is_visible(timeout=1500):
-                    await loc.click(timeout=3000)
-                    submitted = True
-                    break
-            except Exception:  # noqa: BLE001
-                continue
-        if not submitted:
-            try:
+        submit_locator = await page.first_visible_locator(submit_selectors)
+        try:
+            if submit_locator is not None:
+                await submit_locator.click(timeout=3000)
+            else:
                 await pw_loc.press("Enter")
-            except Exception as exc:  # noqa: BLE001
-                return f"[{session.name}] 로그인 제출 실패: {exc}"
+        except Exception as exc:
+            return f"[{session.name}] 로그인 제출 실패: {exc}"
 
         await wait_for_page_ready(page)
 
@@ -265,11 +238,12 @@ class CrossSessionRunner:
             nav_url = tc.feature_url or target_url
             try:
                 await primary_page.goto(nav_url, timeout=15000)
-                await wait_for_page_ready(primary_page)
             except Exception:  # noqa: BLE001
                 if nav_url != target_url:
                     await primary_page.goto(target_url)
-                    await wait_for_page_ready(primary_page)
+                else:
+                    raise
+            await wait_for_page_ready(primary_page)
 
             # 로그인 페이지 감지 → 자동 재로그인 후 feature_url로 재이동
             pw_count = await primary_page.locator('input[type="password"]').count()
@@ -289,7 +263,9 @@ class CrossSessionRunner:
 
             popup_event = await self._handle_unexpected_popup(primary_page)
             if popup_event and popup_event.resolution == PopupResolution.FAILED_AND_SKIPPED:
-                ss_popup = await self._take_unique_screenshot(primary_page, is_defect=True)
+                ss_popup = await capture_defect_screenshot(
+                    primary_page, capture_desktop=not self._headless
+                )
                 return TestResult(
                     tc=tc,
                     status=TestResultStatus.BLOCKED,
@@ -369,39 +345,17 @@ class CrossSessionRunner:
 
         except Exception as exc:  # noqa: BLE001 - 블랙박스 테스트 특성상 광범위 예외 처리가 필요
             reproduction_path.append(f"예외 발생: {exc}")
+            defect_screenshot = await capture_defect_screenshot(
+                primary_page, capture_desktop=not self._headless
+            )
             return TestResult(
                 tc=tc,
                 status=TestResultStatus.FAIL,
                 detail_summary=f"테스트 실행 중 예외 발생: {exc}",
                 reproduction_path=reproduction_path,
                 executed_at=datetime.now(),
+                screenshot_after=defect_screenshot,
             ), [], []
-
-    # ── 스크린샷 촬영 ────────────────────────────────────────────────
-
-    async def _take_unique_screenshot(self, page: Page, is_defect: bool = False) -> str | None:
-        """현재 화면을 PNG로 저장한다. 이전에 찍은 것과 동일한 화면이면 저장하지 않고 None 반환."""
-        try:
-            png_bytes = await page.screenshot(full_page=False)
-        except Exception:
-            return None
-
-        hash_scope = "defect" if is_defect else "state"
-        img_hash = f"{hash_scope}:{hashlib.md5(png_bytes).hexdigest()}"
-        if img_hash in self._screenshot_hashes:
-            return None
-        self._screenshot_hashes.add(img_hash)
-
-        screenshots_dir = DEFECT_SCREENSHOT_DIR if is_defect else STATE_SCREENSHOT_DIR
-        screenshots_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y-%m-%d %H %M %S")
-        path = screenshots_dir / f"{ts}.png"
-        suffix = 1
-        while path.exists():
-            path = screenshots_dir / f"{ts}_{suffix:03d}.png"
-            suffix += 1
-        path.write_bytes(png_bytes)
-        return str(path)
 
     # ── AI 플래닝 기반 실제 실행 ─────────────────────────────────────
 
@@ -415,84 +369,54 @@ class CrossSessionRunner:
         4) 실행 전/후 스냅샷으로 AI에게 PASS/FAIL 판정 + 스크린샷(후) 촬영
         반환: (status, observation, reproduction_path, after_snapshot, ss_before, ss_after)
         """
-        before_snapshot = await capture_snapshot(page)
-        ss_before = await self._take_unique_screenshot(page)
+        try:
+            before_snapshot = await capture_snapshot(page)
+        except Exception as exc:
+            reason = f"계획 전 화면 준비 실패: {exc}"
+            reproduction_path.append(reason)
+            screenshot = await capture_defect_screenshot(page, capture_desktop=not self._headless)
+            return TestResultStatus.BLOCKED, reason, reproduction_path, None, None, screenshot
+        ss_before = await self._state_screenshots.capture(page, before_snapshot)
         elem_names = ", ".join(f"[{e.index}]{e.name}" for e in before_snapshot.elements[:15])
         logger.info(
             "[TC %s] plan_actions 시작 — URL: %s / 추출 요소 수: %d / 앞15개: %s",
             tc.tc_id, before_snapshot.url, len(before_snapshot.elements), elem_names,
         )
 
-        plan: ActionPlan | None = None
-        failure_context = ""
-        reasons: list[str] = []
-        for attempt in range(1, MAX_PLANNING_ATTEMPTS + 1):
-            if attempt > 1:
-                before_snapshot = await capture_snapshot(page)
-            plan = await self._ai_client.plan_actions(
-                tc, before_snapshot, failure_context=failure_context
+        plan = await self._ai_client.plan_actions(tc, before_snapshot)
+        if not plan.steps or not plan.is_confident:
+            reason = plan.reasoning or "실행 가능한 확실한 단계 없음"
+            reproduction_path.append(f"{len(reproduction_path) + 1}.계획 보류: {reason}")
+            ss_after = await capture_defect_screenshot(
+                page, capture_desktop=not self._headless
             )
-            if plan.steps:
-                break
-            reason = plan.reasoning or "실행 가능한 단계 없음"
-            reasons.append(reason)
-            logger.info(
-                "[TC %s] 플래닝 %d/%d 실패 (%s)",
-                tc.tc_id, attempt, MAX_PLANNING_ATTEMPTS, reason,
-            )
-            failure_context = (
-                f"{attempt}차 계획의 steps가 비어 있었음. 사유: {reason}. "
-                "가시 텍스트와 실제 요소 이름을 다시 대조해 실행 가능한 대체 경로를 찾으세요."
-            )
-
-        if plan is None or not plan.steps:
-            final_reason = reasons[-1] if reasons else "실행 가능한 단계 없음"
-            logger.warning(
-                "[TC %s] BLOCKED — %d회 계획 후에도 steps 없음: %s",
-                tc.tc_id, MAX_PLANNING_ATTEMPTS, final_reason,
-            )
-            reproduction_path.append(
-                f"2.AI가 {MAX_PLANNING_ATTEMPTS}회 계획했으나 실행 단계 없음 "
-                f"(사유: {final_reason})"
-            )
-            ss_after = await self._take_unique_screenshot(page, is_defect=True)
-            return (
-                TestResultStatus.BLOCKED,
-                f"AI가 {MAX_PLANNING_ATTEMPTS}회 계획했으나 실행 단계를 생성하지 못함: {final_reason}",
-                reproduction_path, None, ss_before, ss_after,
-            )
-
-        if not plan.is_confident:
-            logger.info("[TC %s] AI 확신 부족이나 단계(%d개) 존재 → 실행 시도", tc.tc_id, len(plan.steps))
+            return TestResultStatus.BLOCKED, reason, reproduction_path, None, ss_before, ss_after
 
         try:
             await self._execute_action_plan(page, before_snapshot, plan, reproduction_path)
         except ActionExecutionError as exc:
-            # 실행 실패 → reflection: 현재 페이지 상태로 재계획
-            logger.info("[TC %s] 액션 실행 실패: %s → reflection 재시도", tc.tc_id, exc)
-            fresh_snapshot = await capture_snapshot(page)
-            retry_plan = await self._ai_client.plan_actions(
-                tc, fresh_snapshot,
-                failure_context=f"'{exc}' 오류 발생. 현재 페이지 상태를 보고 다른 방법으로 시도하세요.",
+            # A completed submit may have side effects. Never replay the plan.
+            logger.info("[TC %s] 액션 실행 중단: %s", tc.tc_id, exc)
+            reproduction_path.append(f"실행 중단: {exc}")
+            ss_after = await capture_defect_screenshot(
+                page, capture_desktop=not self._headless
             )
-            if not retry_plan.steps:
-                reproduction_path.append(f"실행 재시도 실패: {exc}")
-                ss_after = await self._take_unique_screenshot(page, is_defect=True)
-                return TestResultStatus.BLOCKED, f"재시도 후에도 액션 실행 실패: {exc}", reproduction_path, None, ss_before, ss_after
-            try:
-                await self._execute_action_plan(page, fresh_snapshot, retry_plan, reproduction_path)
-            except ActionExecutionError as exc2:
-                logger.warning("[TC %s] 재시도도 실패: %s", tc.tc_id, exc2)
-                reproduction_path.append(f"실행 재시도 실패: {exc2}")
-                ss_after = await self._take_unique_screenshot(page, is_defect=True)
-                return TestResultStatus.BLOCKED, f"재시도 후에도 액션 실행 실패: {exc2}", reproduction_path, None, ss_before, ss_after
+            return TestResultStatus.BLOCKED, str(exc), reproduction_path, None, ss_before, ss_after
 
-        after_snapshot = await capture_snapshot(page)
+        try:
+            after_snapshot = await capture_snapshot(page)
+        except Exception as exc:
+            reason = f"결과 화면 준비 실패: {exc}"
+            reproduction_path.append(reason)
+            screenshot = await capture_defect_screenshot(page, capture_desktop=not self._headless)
+            return TestResultStatus.BLOCKED, reason, reproduction_path, None, ss_before, screenshot
         judgement = await self._ai_client.judge_execution_result(tc, before_snapshot, after_snapshot)
-        ss_after = await self._take_unique_screenshot(
-            page,
-            is_defect=judgement.status in {TestResultStatus.FAIL, TestResultStatus.BLOCKED},
-        )
+        if judgement.status in {TestResultStatus.FAIL, TestResultStatus.BLOCKED}:
+            ss_after = await capture_defect_screenshot(
+                page, capture_desktop=not self._headless
+            )
+        else:
+            ss_after = await self._state_screenshots.capture(page, after_snapshot)
         reproduction_path.append(f"{len(reproduction_path) + 1}.결과 확인: {judgement.observation}")
 
         return judgement.status, judgement.observation, reproduction_path, after_snapshot, ss_before, ss_after
@@ -500,266 +424,47 @@ class CrossSessionRunner:
     async def _execute_action_plan(
         self, page: Page, snapshot: PageSnapshot, plan: ActionPlan, reproduction_path: list[str]
     ) -> None:
-        """ActionPlan의 각 스텝을 실제 Playwright 동작으로 실행한다.
-
-        요소를 찾는 우선순위:
-          1) element_index가 유효하면 snapshot 기반 → ARIA role+name → get_by_text → CSS
-          2) element_index==-1 또는 범위 초과면 element_name/description 텍스트로 동적 검색
-          3) CLICK 후 서브메뉴 전개 대기
-        """
+        """단계를 한 번씩 실행한다. 요소 표시/활성화 대기는 MCP의 Playwright에 맡긴다."""
         for step in plan.steps:
-            step_no = len(reproduction_path) + 1
-            if step.element_index == -1 or step.element_index >= len(snapshot.elements):
-                raw_name = step.element_name or step.description or ""
-                # AI가 '[메뉴명]' 형식의 따옴표·대괄호를 그대로 쓰는 경우 제거
-                clean_name = raw_name.strip("[]'\"‘’“” ")
-                search_name = clean_name or raw_name
-                if not search_name:
-                    raise ActionExecutionError(
-                        f"element_index={step.element_index}이고 element_name도 없음"
+            element = snapshot.elements[step.element_index] if 0 <= step.element_index < len(snapshot.elements) else None
+            requested_name = (step.element_name or "").strip("[]'\"‘’“” ")
+            name = requested_name or (element.name if element else step.description)
+            if not name:
+                raise ActionExecutionError("조작할 요소 이름이 없음")
+            try:
+                if element and (not requested_name or requested_name.casefold() == element.name.casefold()):
+                    locator = page.action_locator(
+                        element.name, role=element.role, editable=element.editable
                     )
-
-                try:
-                    locator = await self._find_dynamic_element(page, search_name)
-                except ActionExecutionError:
-                    # 폴백: AI가 스냅샷 내 요소를 잘못 -1로 지정한 경우 이름 매칭
-                    matched = next(
-                        (
-                            el for el in snapshot.elements
-                            if el.name.strip() == search_name
-                            or search_name in el.name
-                            or el.name in search_name
-                        ),
-                        None,
-                    )
-                    if matched:
-                        logger.info(
-                            "[스냅샷폴백] '%s' → 요소[%d]('%s')로 대체",
-                            search_name, matched.index, matched.name,
-                        )
-                        locator = await self._resolve_locator(page, matched)
-                    else:
-                        raise ActionExecutionError(f"동적 요소를 찾을 수 없음: '{raw_name}'")
-                label = search_name
-            else:
-                element = snapshot.elements[step.element_index]
-                requested_name = (step.element_name or "").strip("[]'\"‘’“” ")
-                indexed_name = element.name.strip()
-
-                # LLM이 클릭 뒤 새 화면의 index를 예상해서 반환하면 그 번호가 이전
-                # 스냅샷의 전혀 다른 요소를 가리킬 수 있다. 이름이 다를 때는 현재 DOM의
-                # element_name을 우선 사용하고, 찾지 못한 경우에만 index로 폴백한다.
-                names_match = (
-                    not requested_name
-                    or requested_name.casefold() == indexed_name.casefold()
-                    or requested_name.casefold() in indexed_name.casefold()
-                    or indexed_name.casefold() in requested_name.casefold()
-                )
-                if names_match:
-                    locator = await self._resolve_locator(page, element)
-                    label = indexed_name
                 else:
-                    try:
-                        locator = await self._find_dynamic_element(page, requested_name)
-                        label = requested_name
-                        logger.info(
-                            "[이름우선] 계획 index=%d('%s') 대신 현재 DOM의 '%s' 사용",
-                            step.element_index, indexed_name, requested_name,
-                        )
-                    except ActionExecutionError:
-                        locator = await self._resolve_locator(page, element)
-                        label = indexed_name
-
-            try:
+                    # A submenu may not exist yet. The lazy locator waits when used.
+                    locator = page.action_locator(
+                        name, editable=step.action in {ActionType.FILL, ActionType.SELECT_OPTION, ActionType.SET_FILES}
+                    )
                 await self._perform_action(locator, step)
-            except Exception as exc:  # noqa: BLE001
-                err = str(exc)
-                if step.action == ActionType.FILL and (
-                    "not an <input>" in err or "not a " in err
-                ):
-                    # <select> 요소 → select_option으로 자동 전환
-                    try:
-                        tag = await locator.evaluate("el => el.tagName.toLowerCase()")
-                        if tag == "select":
-                            await locator.select_option(step.value or "", timeout=5000)
-                            reproduction_path.append(f"{step_no}.{step.description or step.action.value}")
-                            continue
-                    except Exception:  # noqa: BLE001
-                        pass
-                    # label 요소를 fill 하려다 실패 → label의 for 속성으로 input 찾아 재시도
-                    try:
-                        for_attr = await locator.get_attribute("for")
-                        if for_attr:
-                            input_loc = page.locator(f"#{for_attr}").first
-                            if await input_loc.count() > 0:
-                                await input_loc.fill(step.value or "", timeout=5000)
-                                reproduction_path.append(f"{step_no}.{step.description or step.action.value}")
-                                continue
-                    except Exception:  # noqa: BLE001
-                        pass
+            except Exception as exc:
                 raise ActionExecutionError(
-                    f"'{label}' 대상 {step.action.value} 실행 실패: {exc}"
+                    f"'{name}' 대상 {step.action.value} 실행 실패: {exc}"
                 ) from exc
-
-            reproduction_path.append(f"{step_no}.{step.description or step.action.value}")
-
-            # CLICK 후 서브메뉴·페이지 전환 대기 (패널 애니메이션 포함)
-            if step.action == ActionType.CLICK:
-                await asyncio.sleep(1.0)
-
-    @staticmethod
-    async def _find_dynamic_element(page: Page, search_text: str):
-        """동적으로 나타난 요소(서브메뉴, 팝업 버튼 등)를 텍스트로 찾는다."""
-        # 1) 정확한 innerText
-        loc = page.get_by_text(search_text, exact=True).first
-        if await loc.count() > 0:
-            resolved = await _resolve_if_label(page, loc)
-            if resolved:
-                return resolved
-        # 2) 부분 innerText
-        loc = page.get_by_text(search_text, exact=False).first
-        if await loc.count() > 0:
-            resolved = await _resolve_if_label(page, loc)
-            if resolved:
-                return resolved
-        # 3) ARIA role + name (aria-label 속성만 있고 innerText 없는 버튼/링크 대응)
-        for role in (
-            "button", "link", "menuitem", "tab", "option",
-            "combobox", "listitem", "navigation", "checkbox", "switch",
-        ):
-            try:
-                loc = page.get_by_role(role, name=search_text, exact=False).first  # type: ignore[arg-type]
-                if await loc.count() > 0:
-                    return loc
-            except Exception:  # noqa: BLE001
-                pass
-        # 4) 인터랙티브 요소에서 부분 텍스트 (has_text 필터)
-        short = search_text[:20].strip()
-        loc = page.locator(
-            'button:visible, a:visible, [role="menuitem"]:visible, [role="button"]:visible, li:visible'
-        ).filter(has_text=short).first
-        if await loc.count() > 0:
-            return loc
-        # 5) 특수문자(괄호 등) 없는 핵심 단어로 재시도
-        import re as _re  # noqa: PLC0415
-        core = _re.sub(r"[()（）\[\]『』【】]", "", search_text).strip()
-        if core and core != search_text:
-            loc = page.get_by_text(core, exact=False).first
-            if await loc.count() > 0:
-                return loc
-            for role in ("button", "link", "menuitem", "tab"):
-                try:
-                    loc = page.get_by_role(role, name=core, exact=False).first  # type: ignore[arg-type]
-                    if await loc.count() > 0:
-                        return loc
-                except Exception:  # noqa: BLE001
-                    pass
-        raise ActionExecutionError(f"동적 요소를 찾을 수 없음: '{search_text}'")
-
-    @staticmethod
-    async def _resolve_locator(page: Page, element: "PageElement"):
-        """여러 전략으로 요소 locator를 반환한다. 모두 실패하면 ActionExecutionError."""
-        _ARIA_ROLES = {
-            "button", "link", "textbox", "checkbox", "radio",
-            "combobox", "menuitem", "tab", "switch", "searchbox",
-            "option", "listitem", "menu", "navigation",
-        }
-        name = element.name
-        role = element.role
-
-        # 1) 표준 ARIA role + name
-        if role in _ARIA_ROLES:
-            try:
-                loc = page.get_by_role(role, name=name, exact=False).first
-                if await loc.count() > 0:
-                    return loc
-            except Exception:  # noqa: BLE001
-                pass
-
-        # 2) 텍스트 일치 (커스텀 컴포넌트 대응, label 태그 제외)
-        try:
-            loc = page.get_by_text(name, exact=False).first
-            if await loc.count() > 0:
-                # label 태그가 선택되면 건너뜀 (fill 시도 시 실패하므로)
-                tag = await loc.evaluate("el => el.tagName.toLowerCase()")
-                if tag != "label":
-                    return loc
-        except Exception:  # noqa: BLE001
-            pass
-
-        # 3) editable 요소 — placeholder / 첫 번째 텍스트 입력창
-        if element.editable:
-            short = name[:20].strip()
-            selectors = []
-            name_lower = name.lower()
-            if "비밀번호" in name or "password" in name_lower:
-                selectors.extend([
-                    'input[type="password"]:visible',
-                    'input[name*="password" i]:visible',
-                    'input[id*="password" i]:visible',
-                ])
-            else:
-                selectors.extend([
-                    f'input[placeholder*="{short}"]',
-                    'input[type="text"]:visible',
-                    'input[name*="user" i]:visible',
-                    'input[id*="user" i]:visible',
-                    'input[name*="id" i]:visible',
-                    'input[id*="id" i]:visible',
-                ])
-            selectors.append(
-                'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):visible'
-            )
-            for sel in selectors:
-                try:
-                    loc = page.locator(sel).first
-                    if await loc.count() > 0:
-                        return loc
-                except Exception:  # noqa: BLE001
-                    pass
-
-        raise ActionExecutionError(f"요소를 찾을 수 없음: '{name}' (role={role})")
+            reproduction_path.append(step.render(len(reproduction_path) + 1))
 
     @staticmethod
     async def _perform_action(locator, step: ActionStep) -> None:
         if step.action == ActionType.CLICK:
-            # 비활성화 여부 사전 확인 (타임아웃 5초 낭비 방지)
-            try:
-                if await locator.is_disabled(timeout=1000):
-                    # force 클릭 시도 (일부 SPA는 aria-disabled도 동작)
-                    await locator.click(timeout=3000, force=True)
-                    return
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                await locator.click(timeout=5000)
-            except Exception as exc:
-                err = str(exc)
-                if "outside of the viewport" in err:
-                    await locator.scroll_into_view_if_needed(timeout=3000)
-                    try:
-                        await locator.click(timeout=5000)
-                    except Exception:  # noqa: BLE001
-                        await locator.click(timeout=5000, force=True)
-                elif "intercepts pointer events" in err:
-                    await locator.click(timeout=5000, force=True)
-                else:
-                    raise
+            await locator.click(timeout=5000)
         elif step.action == ActionType.FILL:
-            await locator.fill(step.value or "", timeout=5000)
+            # Determine the control type before acting, rather than fail and retry.
+            tag = await locator.evaluate("el => el.tagName.toLowerCase()")
+            if tag == "select":
+                await locator.select_option(step.value or "", timeout=5000)
+            else:
+                await locator.fill(step.value or "", timeout=5000)
         elif step.action == ActionType.SELECT_OPTION:
             await locator.select_option(step.value or "", timeout=5000)
         elif step.action == ActionType.SET_FILES:
             await locator.set_input_files(step.value or "", timeout=5000)
         elif step.action == ActionType.CHECK:
-            try:
-                await locator.check(timeout=5000)
-            except Exception as exc:
-                if "Not a checkbox" in str(exc):
-                    # checkbox가 아닌 커스텀 토글 버튼 → click으로 대체
-                    await locator.click(timeout=5000)
-                else:
-                    raise
+            await locator.check(timeout=5000)
         elif step.action == ActionType.PRESS:
             await locator.press(step.value or "Enter", timeout=5000)
         else:

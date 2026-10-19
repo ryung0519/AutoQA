@@ -17,6 +17,7 @@ ExcelReporter, HIRAgent)을 직접 구현하지 않고 "지휘"만 한다 - 단�
 from __future__ import annotations
 
 import dataclasses
+from autoqa.config_loader import ExplorationStart
 import json
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -76,6 +77,7 @@ class AutoQATreeOrchestrator:
         memory_store: UrlBoundMemoryStore | None = None,
         headless_browser: bool = True,
         sessions: list[SessionContext] | None = None,
+        exploration_start: ExplorationStart | None = None,
     ) -> None:
         self._ai_client = ai_client
         self._memory_store = memory_store or UrlBoundMemoryStore()
@@ -85,7 +87,10 @@ class AutoQATreeOrchestrator:
             (s for s in (sessions or []) if s.name == "user"),
             (sessions[0] if sessions else None),
         )
-        self.tree_explorer = TreeExplorer(ai_client, headless=headless_browser, session=crawl_session)
+        self.tree_explorer = TreeExplorer(
+            ai_client, headless=headless_browser, session=crawl_session,
+            exploration_start=exploration_start,
+        )
         self.tc_generator = TCGenerator(ai_client)
         self.cross_session_runner = CrossSessionRunner(ai_client, headless=headless_browser)
         self.excel_reporter = ExcelReporter()

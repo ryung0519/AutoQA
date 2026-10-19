@@ -19,7 +19,9 @@ from urllib.parse import urlparse
 
 from autoqa.core.models import FeatureCategoryLevel, FeatureNode, FeatureTree
 
-PROJECT_ROOT = Path(__file__).parent.parent
+from autoqa.paths import WORKSPACE
+
+PROJECT_ROOT = WORKSPACE
 DEFAULT_FEATURE_TREE_DIR = PROJECT_ROOT / "feature_trees"
 
 

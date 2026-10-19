@@ -1,5 +1,5 @@
 """
-Playwright 페이지 -> PageSnapshot 추출 헬퍼
+Playwright MCP 페이지 -> PageSnapshot 추출 헬퍼
 
 Claude/GPT/Gemini 등 어떤 AI를 쓰든 "현재 페이지에 뭐가 있는지"를 동일한 형태로
 전달해야 하므로, 이 변환 로직을 한 곳에 모아둔다.
@@ -11,9 +11,7 @@ Claude/GPT/Gemini 등 어떤 AI를 쓰든 "현재 페이지에 뭐가 있는지"
 
 from __future__ import annotations
 
-import asyncio
-
-from playwright.async_api import Page
+from autoqa.modules.mcp_browser import Page
 
 from autoqa.core.models import PageElement
 from autoqa.utils.ai_client import PageSnapshot
@@ -37,25 +35,31 @@ EDITABLE_ROLES = {"textbox", "searchbox", "combobox"}
 MAX_ELEMENTS = 100         # 프롬프트 길이를 위해 상한을 둔다
 MAX_VISIBLE_TEXT_CHARS = 5000
 
-# SPA(React/Vue 등)는 page.goto()의 'load' 이벤트가 끝난 뒤에도 자바스크립트가
-# 화면을 추가로 그리는 시간이 필요하다. 이 시간을 기다리지 않으면 로그인 폼 등이
-# 아직 그려지기 전의 빈 화면을 스냅샷으로 캡처해버려, AI가 요소를 전혀 인식하지
-# 못하고 모든 TC가 BLOCKED 처리되는 문제가 생긴다.
-SPA_RENDER_WAIT_SECONDS = 1.5
+# MCP snapshots describe the current DOM; they do not guarantee app readiness.
+# Wait only while the page explicitly looks empty/loading, not for network idle.
+PAGE_READY_TIMEOUT_MS = 8000
+_PAGE_READY = r"""() => {
+    const body = document.body;
+    if (!body) return false;
+    const visible = el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 &&
+            getComputedStyle(el).visibility !== 'hidden';
+    };
+    if ([...document.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')]
+        .some(visible)) return false;
+    const text = (body.innerText || '').trim().replace(/\s+/g, ' ');
+    const loadingOnly = /^(loading|please wait|로딩\s*중|로딩|불러오는\s*중|잠시만\s*기다려\s*주세요)[.\s…!]*$/i;
+    if (loadingOnly.test(text)) return false;
+    return !!text || [...body.querySelectorAll('input, button, select, textarea, img, canvas, svg')]
+        .some(visible);
+}"""
 
 
 async def wait_for_page_ready(page: Page) -> None:
-    """
-    네트워크 요청이 잠잠해질 때까지 기다린 뒤, SPA 렌더링 시간을 추가로 확보한다.
-    page.goto() 직후 또는 클릭/입력 등 화면 전환이 일어난 직후에 호출한다.
-    """
-    try:
-        await page.wait_for_load_state("networkidle", timeout=8000)
-    except Exception:  # noqa: BLE001
-        # 사이트가 계속 백그라운드 요청을 보내는 등 networkidle에 끝내 도달하지 못해도
-        # 치명적 오류로 보지 않고, 고정 대기만으로 최대한 화면이 그려지길 기다린다.
-        pass
-    await asyncio.sleep(SPA_RENDER_WAIT_SECONDS)
+    """빈/로딩 화면만 조건부 대기한다. 클릭이나 AI 호출로 렌더링을 유도하지 않는다."""
+    await page.wait_for_load_state("domcontentloaded", timeout=PAGE_READY_TIMEOUT_MS)
+    await page.wait_for_function(_PAGE_READY, timeout=PAGE_READY_TIMEOUT_MS)
 
 
 async def capture_snapshot(page: Page) -> PageSnapshot:
@@ -89,11 +93,11 @@ async def capture_snapshot(page: Page) -> PageSnapshot:
 
 async def _extract_interactive_elements(page: Page) -> list[PageElement]:
     """
-    Playwright의 accessibility.snapshot()을 순회하며 상호작용 가능한 요소만 모은다.
-    접근성 트리 결과가 빈약하면 JS 직접 추출로 폴백한다.
+    MCP browser_snapshot에서 상호작용 가능한 요소를 모은다.
+    MCP로 실행한 DOM 추출 결과를 병합하여 커스텀 컨트롤도 보존한다.
     """
     try:
-        tree = await page.accessibility.snapshot(interesting_only=True)
+        tree = await page.accessibility_snapshot()
     except Exception:  # noqa: BLE001
         tree = None
 
@@ -199,13 +203,12 @@ async def _extract_elements_via_js(page: Page) -> list[PageElement]:
 
 async def _extract_nav_structure(page: Page) -> str:
     """
-    페이지의 모든 인터랙티브 요소 텍스트 + 섹션 제목을 추출한다.
+    페이지의 메뉴 후보 텍스트와 위치를 추출한다.
     특정 CSS 클래스에 의존하지 않으므로 좌/우 어느 위치의 메뉴도 캡처한다.
     """
     try:
         items: list[dict] = await page.evaluate("""() => {
             const interactiveTags = 'a, button, [role="menuitem"], [role="tab"], [role="link"]';
-            const headingTags = 'h1, h2, h3, [class*="title"], [class*="header"], [class*="section"]';
             const interactives = Array.from(document.querySelectorAll(interactiveTags))
                 .filter(e => {
                     const r = e.getBoundingClientRect();
@@ -215,22 +218,9 @@ async def _extract_nav_structure(page: Page) -> str:
                     text: (e.innerText || e.textContent || e.getAttribute('aria-label') || '').trim(),
                     x: Math.round(e.getBoundingClientRect().x),
                     y: Math.round(e.getBoundingClientRect().y),
-                    kind: 'nav',
                 }))
                 .filter(e => e.text.length > 0 && e.text.length <= 40);
-            const headings = Array.from(document.querySelectorAll(headingTags))
-                .filter(e => {
-                    const r = e.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
-                })
-                .map(e => ({
-                    text: (e.innerText || e.textContent || '').trim().split('\\n')[0],
-                    x: Math.round(e.getBoundingClientRect().x),
-                    y: Math.round(e.getBoundingClientRect().y),
-                    kind: 'heading',
-                }))
-                .filter(e => e.text.length > 0 && e.text.length <= 50);
-            return [...interactives, ...headings];
+            return interactives;
         }""")
     except Exception:  # noqa: BLE001
         return ""
@@ -243,9 +233,6 @@ async def _extract_nav_structure(page: Page) -> str:
     for item in sorted(items, key=lambda e: (e.get("y", 0), e.get("x", 0))):
         text = item.get("text", "").strip()
         if not text or text in seen:
-            continue
-        # 섹션 제목(heading)은 클릭 불가 요소이므로 제외 — AI가 잘못 클릭 시도하는 것을 방지
-        if item.get("kind") == "heading":
             continue
         seen.add(text)
         x = item.get("x", 0)

@@ -23,7 +23,9 @@ from autoqa.utils.logger import get_logger
 logger = get_logger(__name__)
 
 # 프로젝트 루트: autoqa/utils/doc_reader.py → 두 단계 위
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from autoqa.paths import WORKSPACE
+
+PROJECT_ROOT = WORKSPACE
 
 _SUPPORTED_EXTENSIONS = {".pdf", ".xlsx", ".xls"}
 

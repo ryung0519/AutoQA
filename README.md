@@ -18,7 +18,7 @@ AI 판단 로직은 Claude / GPT / Gemini 중 원하는 프로바이더로 교�
 
 | 단계 | 내용 | 담당 |
 |---|---|---|
-| 1. 크롤링 | Playwright로 사이트 BFS 탐색, AI가 기능을 대/중/소분류로 분류 | 자동 |
+| 1. 크롤링 | Playwright MCP로 사이트 BFS 탐색, AI가 기능을 대/중/소분류로 분류 | 자동 |
 | 사람 검수 | Excel 열어서 불필요한 기능 삭제, 이름 수정, 저장 후 Enter | **사람** |
 | 2. TC 생성 | 기능별 정상/경계/네거티브 TC를 AI가 생성 | 자동 |
 | 3. 실행 | 접근성 트리 기반으로 AI가 액션 플랜 수립 → 실제 클릭/입력 | 자동 |
@@ -31,10 +31,30 @@ AI 판단 로직은 Claude / GPT / Gemini 중 원하는 프로바이더로 교�
 
 ### 1. 설치
 
+Python 3.10 이상과 Node.js 18 이상(npx 포함)이 필요합니다.
+
 ```bash
 pip install -r requirements.txt
-python -m playwright install chromium
+npx -y --package=@playwright/mcp@0.0.68 playwright install chromium
 ```
+
+브라우저 연결은 `Python → MCP stdio → @playwright/mcp@0.0.68 → Chromium`입니다.
+Python Playwright 패키지를 직접 사용하지 않습니다. `1_main.py`, `2_main.py`,
+`explore*.py`는 공통 MCP 어댑터를 사용합니다. 실행할 때 서버가 자동으로 시작되고
+종료되므로 별도 MCP 서버 등록은 필요하지 않습니다. 최초 실행은 npm 다운로드를 위해
+인터넷 연결이 필요합니다.
+
+각 사용자 컨텍스트마다 독립된 MCP 서버와 메모리 프로필을 사용하여 쿠키와 로그인 상태를
+분리합니다. 접근성 정보는 `browser_snapshot`, 기존 locator/DOM 조작은
+`browser_run_code`로 실행합니다. AI의 액션 플랜 생성 방식은 유지됩니다.
+서버 도구 호환성을 위해 버전을 고정했으므로 임의로 `latest`로 변경하지 마세요.
+공식 도구 명세: https://github.com/microsoft/playwright-mcp/tree/v0.0.68
+
+`npx`가 PATH에 없다면 `AUTOQA_MCP_COMMAND`에 npx 실행 파일의 절대 경로를 지정할 수 있습니다.
+Windows 예: `$env:AUTOQA_MCP_COMMAND = "C:\Program Files\nodejs\npx.cmd"`.
+
+로컬 HTML은 `file://` 대신 localhost HTTP 서버로 제공하세요. 통합 테스트는
+fixture HTTP 서버를 자동으로 시작하고 종료합니다.
 
 ### 2. config.yaml 설정
 
@@ -221,6 +241,18 @@ autoqa-tree/
 
 실행 단계(3단계)는 사이트 HTML 구조를 미리 알지 못해도 동작합니다. Playwright 접근성 트리에서 버튼/입력창/링크의 이름과 역할을 추출하고, AI가 TC 시나리오에 맞는 조작 순서를 판단해 실제로 클릭·입력합니다.
 
+렌더링을 위해 반복 클릭하거나 같은 화면으로 AI 계획을 여러 번 요청하지 않습니다.
+- 페이지마다 `networkidle`과 고정 1.5초를 기다리던 처리를 없애고, 화면의 로딩 상태만 조건부로 확인합니다.
+- AI 계획은 TC별 세션 실행에서 1회 요청합니다. 빈 계획·확신 부족·실행 실패는 BLOCKED로 기록합니다.
+- 실패한 클릭을 강제로 재시도하거나, 일부 실행한 계획 전체를 다시 실행하지 않습니다.
+- 다음 단계의 요소가 늦게 나타나면 MCP 내부 Playwright locator가 표시·활성화 조건을 기다립니다.
+- 로그인은 후보를 읽어 확인한 후 한 번 제출합니다. 실패 후 다른 버튼이나 Enter로 다시 제출하지 않습니다.
+
+SPA 탐색은 링크·내비게이션 메뉴·탭만 열고, 본문의 일반 버튼이나 로그아웃은 누르지 않습니다.
+메뉴를 열어 화면을 발견하는 SPA 탐색, 접근성 정보에 빠진 커스텀 컨트롤 추출,
+실행 결과에 대한 AI 판정은 유지됩니다. API 호출 제한을 위한 대기와 데스크톱 캡처의
+창 전환 대기는 렌더링 재시도와 다른 목적이므로 유지됩니다.
+
 다음 케이스는 자동 실행이 막힐 수 있습니다.
 
 - 텍스트 없이 아이콘만 있는 버튼
@@ -236,14 +268,14 @@ autoqa-tree/
 
 **대부분의 TC가 BLOCKED로 나옴**
 
-가장 흔한 원인은 SPA(React/Vue 등)에서 자바스크립트 렌더링이 늦게 완료되는 경우입니다. `page_snapshot.py`의 `SPA_RENDER_WAIT_SECONDS` 값을 늘려보세요. 그 외에 로그인 폼이 iframe 안에 있거나, 버튼에 텍스트 라벨이 없는 경우도 원인이 될 수 있습니다.
+렌더링 지연은 `page_snapshot.py`의 조건부 준비 확인으로 처리합니다. 빈 화면, 로딩 문구, `aria-busy` 또는 불확정 진행 표시가 유지되면 최대 8초 후 중단합니다. 앱이 로딩 상태를 표시하지 않고 나중에 내용을 바꾸는 경우에는 해당 앱의 준비 조건을 추가해야 합니다. iframe 내부 요소나 라벨 없는 버튼, 실제 요소 이름과 다른 계획도 BLOCKED의 원인이 될 수 있습니다.
 
 **`BrowserType.launch: Executable doesn't exist`**
 
 Playwright 브라우저 실행파일이 없는 상태입니다.
 
 ```bash
-python -m playwright install chromium
+npx -y --package=@playwright/mcp@0.0.68 playwright install chromium
 ```
 
 **`OSError: [WinError 123]`**
@@ -271,3 +303,57 @@ PYTHONPATH=. python -m pytest tests/ -v
 2. `BaseLLMProvider` 상속
 3. `async def _complete(self, system: str, user_prompt: str) -> str` 구현
 4. `factory.py`의 `PROVIDER_REGISTRY`에 등록
+
+
+### 로그인 후 첫 동작 지정·기억 (선택, 1단계 전용)
+
+`python 1_main.py` 실행 시 저장된 첫 동작이 없으면 다음 선택지가 표시됩니다.
+
+- **1번**: 메뉴/버튼 이름을 입력하면 로그인 후 자동으로 한 번 클릭합니다.
+- **2번**: 로그인 후 브라우저에서 직접 한 번 클릭하고 터미널에서 Enter를 누릅니다.
+  클릭한 요소를 기록하고, 이번 실행에서는 다시 누르지 않은 채 탐색을 시작합니다.
+- **Enter**: 첫 동작 지정 없이 기존 탐색을 진행합니다.
+
+성공한 첫 동작은 `.exploration_starts.json`에 사이트 URL별로 저장됩니다.
+다음 실행에서는 값이 있으므로 묻거나 직접 조작할 필요 없이 자동 클릭합니다.
+2번을 선택해도 저장된 값이 있으면 자동 클릭하며, 다시 기록하려면 초기화하세요.
+비대화형 실행에서 저장값/설정이 없으면 선택 질문 없이 건너뜁니다.
+
+```powershell
+# 이름을 직접 지정 (성공하면 저장)
+python 1_main.py --first-click "사업관리"
+
+# 저장값이 없으면 직접 한 번 클릭해 기록
+python 1_main.py --manual-start
+
+# 현재 사이트의 저장값을 지우고 새로 직접 기록
+python 1_main.py --reset-first-action --manual-start
+
+# 이번 실행만 첫 동작 건너뛰기 (저장값은 유지)
+python 1_main.py --skip-first-action
+```
+
+직접 기록할 때는 브라우저가 자동으로 표시됩니다. 로그인된 같은 탭에서 원하는
+요소를 한 번 클릭한 뒤 터미널에서 Enter를 누르세요. 첫 클릭만 기록합니다.
+새 탭이나 iframe 내부 클릭은 기록 대상으로 지원하지 않습니다.
+요소 이름과 선택자를 저장하며 비밀번호나 입력값은 저장하지 않습니다.
+화면 구조가 바뀌어 재실행이 실패하면 초기화하고 다시 기록하세요.
+
+`config.yaml`에 이름을 미리 넣어 둘 수도 있습니다. 명령줄의 이름 > 설정의 이름 >
+사이트별 저장값 순서로 적용됩니다. `--reset-first-action`은 이번 실행에서 설정의 이름도 무시합니다.
+
+```yaml
+exploration_start:
+  mode: none     # none: 저장값 사용 또는 선택 / click: 지정 이름 / manual: 값이 없으면 직접 기록
+  target: ""     # 예: "사업관리"
+```
+
+첫 동작은 로그인 후 첫 스냅샷 수집 전에 실행되며 실패하면 탐색을 중단합니다.
+계정이 없으면 사이트를 연 직후 적용됩니다. 첫 화면 지정은 탐색 범위를 제한하는
+기능은 아니며 `2_main.py`의 TC 실행에는 적용되지 않습니다.
+# AI 앱에서 MCP 서버로 사용
+
+설치 가능한 공통 stdio MCP 서버를 제공합니다. 프로젝트 폴더에서
+`python -m pip install ".[gpt]"`로 설치한 뒤 AI 앱에 연결하세요.
+설정 예시와 사용 순서는 [MCP 설치 안내](docs/mcp.md)를 참고하세요.
+기존 `python 1_main.py`, `python 2_main.py`도 계속 사용할 수 있습니다.

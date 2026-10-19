@@ -6,6 +6,9 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+.runtime/
+.exploration_starts.json
+.exploration_starts.tmp
 *.egg-info/
 dist/
 build/

@@ -1,0 +1,11 @@
+target_url: https://example.com
+provider: gpt
+# Set OPENAI_API_KEY in the server environment, or add api_key locally.
+show_browser: false
+accounts:
+  user:
+    username: ""
+    password: ""
+exploration_start:
+  mode: none
+  target: ""
